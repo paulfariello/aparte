@@ -37,12 +37,14 @@ dirs = "^2.0"
 flexi_logger = "^0.27"
 futures = "^0.3"
 fuzzy-matcher = "^0.3"
+hmac = "0.11"
 hsluv = "^0.1"
 image = { version = "0.25.1", optional = true }
 itertools = "0.12.1"
 libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.20.0" }
 linked_hash_set = "^0.1"
 log = "^0.4"
+prost = "0.9"
 radix_trie = "0.3.0"
 rand = "0.7.3" # same as libsignal
 reqwest = { version = "0.12.3", optional = true }
