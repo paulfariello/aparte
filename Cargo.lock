@@ -187,6 +187,7 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
+ "curve25519-dalek",
  "derive-error",
  "diesel",
  "diesel_migrations",
@@ -210,7 +211,9 @@ dependencies = [
  "secrecy",
  "serde",
  "sha1",
+ "sha2 0.9.9",
  "sixel-image",
+ "subtle",
  "tempfile",
  "terminus",
  "test-log",
@@ -222,7 +225,9 @@ dependencies = [
  "unicode-segmentation",
  "uuid",
  "vt100 0.15.2",
+ "x25519-dalek",
  "xmpp-parsers",
+ "zeroize",
 ]
 
 [[package]]

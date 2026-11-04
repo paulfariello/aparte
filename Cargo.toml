@@ -28,6 +28,7 @@ backtrace = "^0.3"
 base64 = "0.21.7"
 bytes = "^0.5"
 chrono = { version = "^0.4", features = ["unstable-locales"] }
+curve25519-dalek = "3.2"
 clap = { version = "4.0.32", features = ["derive"] }
 derive-error = "0.0.4"
 diesel = { version = "^2.0", features = ["sqlite", "returning_clauses_for_sqlite_3_35", "r2d2"] }
@@ -50,6 +51,8 @@ secrecy = { version = "0.8.0", features = ["serde"] }
 serde = { version = "^1.0", features = ["derive"] }
 sha1 = "0.10.6"
 sixel-image = { git = "https://github.com/paulfariello/sixel-image.git", branch = "feat/from-parts", optional = true }
+sha2 = "0.9"
+subtle = "2.4"
 terminus = { path = "terminus" }
 crossterm = { version = "0.28", features = ["event-stream"] }
 textwrap = "^0.12"
@@ -58,6 +61,8 @@ tokio-xmpp = { version = "5.0", features = ["starttls", "direct-tls"] }
 toml = "^0.5"
 unicode-display-width = "0.3.0"
 unicode-segmentation = "^1.6"
+x25519-dalek = "1.1"
+zeroize = "1.5"
 uuid = { version = "^1.7", features = ["v4"]  }
 xmpp-parsers = "0.22"
 
