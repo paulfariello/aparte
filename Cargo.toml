@@ -29,7 +29,7 @@ cbc = { version = "0.2", features = ["alloc"] }
 base64 = "0.21.7"
 bytes = "^0.5"
 chrono = { version = "^0.4", features = ["unstable-locales"] }
-curve25519-dalek = "3.2"
+curve25519-dalek = "5"
 clap = { version = "4.0.32", features = ["derive"] }
 derive-error = "0.0.4"
 diesel = { version = "^2.0", features = ["sqlite", "returning_clauses_for_sqlite_3_35", "r2d2"] }
@@ -64,7 +64,6 @@ tokio-xmpp = { version = "5.0", features = ["starttls", "direct-tls"] }
 toml = "^0.5"
 unicode-display-width = "0.3.0"
 unicode-segmentation = "^1.6"
-x25519-dalek = "1.1"
 zeroize = "1.5"
 uuid = { version = "^1.7", features = ["v4"]  }
 xmpp-parsers = "0.22"

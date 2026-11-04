@@ -3,11 +3,10 @@ use std::convert::TryInto;
 use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
 use curve25519_dalek::edwards::EdwardsPoint;
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::scalar::{clamp_integer, Scalar};
 use rand::{CryptoRng, Rng};
 use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
-use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::error::{Error, Result};
@@ -54,17 +53,17 @@ impl PublicKey {
         let mut s = [0u8; 32];
         s.copy_from_slice(&signature[32..]);
         s[31] &= 0x7f;
-        if s[31] & 0xe0 != 0 {
-            return false;
-        }
+        let s = match Option::<Scalar>::from(Scalar::from_canonical_bytes(s)) {
+            Some(s) => s,
+            None => return false,
+        };
 
         let mut hash = Sha512::new();
         hash.update(&signature[..32]);
         hash.update(a.compress().as_bytes());
         hash.update(message);
         let h = scalar_from_hash(hash);
-        let r_check =
-            EdwardsPoint::vartime_double_scalar_mul_basepoint(&h, &-a, &Scalar::from_bits(s));
+        let r_check = EdwardsPoint::vartime_double_scalar_mul_basepoint(&h, &-a, &s);
         r_check.compress().as_bytes().ct_eq(&signature[..32]).into()
     }
 }
@@ -91,14 +90,14 @@ impl PrivateKey {
     }
 
     pub fn public_key(&self) -> PublicKey {
-        PublicKey(x25519(*self.0, X25519_BASEPOINT_BYTES))
+        PublicKey(MontgomeryPoint::mul_base_clamped(*self.0).0)
     }
 
     pub fn calculate_agreement(
         &self,
         their_public_key: &PublicKey,
     ) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-        let shared = Zeroizing::new(x25519(*self.0, their_public_key.0));
+        let shared = Zeroizing::new(MontgomeryPoint(their_public_key.0).mul_clamped(*self.0).0);
         if shared.ct_eq(&[0u8; KEY_LEN]).into() {
             return Err(Error::InvalidKey("non contributory agreement"));
         }
@@ -116,8 +115,8 @@ impl PrivateKey {
         let mut nonce = [0u8; 64];
         csprng.fill_bytes(&mut nonce);
 
-        let mut a = Scalar::from_bits(*self.0);
-        let big_a = (&a * &ED25519_BASEPOINT_TABLE).compress();
+        let mut a = Scalar::from_bytes_mod_order(clamp_integer(*self.0));
+        let big_a = (&a * ED25519_BASEPOINT_TABLE).compress();
         let sign_bit = big_a.as_bytes()[31] & 0x80;
 
         let mut hash1 = Sha512::new();
@@ -127,7 +126,7 @@ impl PrivateKey {
         hash1.update(message);
         hash1.update(nonce);
         let mut r = scalar_from_hash(hash1);
-        let big_r = (&r * &ED25519_BASEPOINT_TABLE).compress();
+        let big_r = (&r * ED25519_BASEPOINT_TABLE).compress();
 
         let mut hash = Sha512::new();
         hash.update(big_r.as_bytes());
@@ -157,7 +156,7 @@ impl KeyPair {
     pub fn generate<R: CryptoRng + Rng>(csprng: &mut R) -> Self {
         let mut raw = Zeroizing::new([0u8; KEY_LEN]);
         csprng.fill_bytes(&mut *raw);
-        let private_key = PrivateKey(Zeroizing::new(clamp(*raw)));
+        let private_key = PrivateKey(Zeroizing::new(clamp_integer(*raw)));
         Self {
             public_key: private_key.public_key(),
             private_key,
@@ -170,13 +169,6 @@ impl KeyPair {
             private_key,
         }
     }
-}
-
-fn clamp(mut raw: [u8; KEY_LEN]) -> [u8; KEY_LEN] {
-    raw[0] &= 248;
-    raw[31] &= 127;
-    raw[31] |= 64;
-    raw
 }
 
 fn scalar_from_hash(hash: Sha512) -> Scalar {
