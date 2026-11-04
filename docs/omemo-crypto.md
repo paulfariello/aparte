@@ -78,9 +78,10 @@ interop oracle.
 
 Module `src/omemo/` (not a separate crate: the CLI is a binary crate and the
 types never leave the process; moving to a crate later is mechanical).
-It exposes the same names and shapes as the libsignal subset above so the
-swap in `storage` and `mods/omemo` is a type substitution, with synchronous
-store traits (Aparte only ever resolved the futures with `now_or_never`).
+It keeps the libsignal names for the subset above so the swap in `storage` and
+`mods/omemo` stays close to a type substitution, but drops libsignal's shapes
+where nothing needs them: one synchronous store trait (Aparte only ever
+resolved the futures with `now_or_never`) and plain record structs.
 
 ```
 src/omemo/
@@ -93,7 +94,7 @@ src/omemo/
   state.rs      SessionRecord, SessionState, key records
   session.rs    process_prekey_bundle
   cipher.rs     message_encrypt, message_decrypt
-  store.rs      IdentityKeyStore, SessionStore, PreKeyStore, SignedPreKeyStore
+  store.rs      CryptoStore (identity, session, pre key and signed pre key persistence)
 ```
 
 Crates (all already in `Cargo.lock` transitively, so no new supply chain):

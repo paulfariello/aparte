@@ -37,6 +37,7 @@ dirs = "^2.0"
 flexi_logger = "^0.27"
 futures = "^0.3"
 fuzzy-matcher = "^0.3"
+hkdf = "0.11"
 hmac = "0.11"
 hsluv = "^0.1"
 image = { version = "0.25.1", optional = true }
