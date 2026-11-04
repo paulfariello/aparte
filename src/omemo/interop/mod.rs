@@ -14,6 +14,7 @@ use super::store::CryptoStore;
 use crate::omemo as native;
 
 mod golden;
+mod hostile;
 mod wire;
 
 type Address = (String, u32);

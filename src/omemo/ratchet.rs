@@ -38,6 +38,8 @@ impl ChainKey {
             .index
             .checked_add(1)
             .ok_or(Error::InvalidState("chain index overflow"))?;
+        #[cfg(test)]
+        work::count(&work::CHAIN_STEPS);
         Ok(Self {
             key: hmac(&*self.key, CHAIN_KEY_SEED),
             index,
@@ -45,6 +47,8 @@ impl ChainKey {
     }
 
     pub fn message_keys(&self) -> MessageKeys {
+        #[cfg(test)]
+        work::count(&work::MESSAGE_KEYS);
         let seed = hmac(&*self.key, MESSAGE_KEY_SEED);
         let okm = hkdf::<80>(None, &*seed, b"WhisperMessageKeys");
         MessageKeys {
@@ -52,6 +56,27 @@ impl ChainKey {
             mac_key: Zeroizing::new(okm[32..64].try_into().expect("32 byte slice")),
             iv: Zeroizing::new(okm[64..].try_into().expect("16 byte slice")),
         }
+    }
+}
+
+/// Per-thread key derivation counters so tests can bound the work an input causes.
+#[cfg(test)]
+pub(super) mod work {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    thread_local! {
+        pub static CHAIN_STEPS: Cell<u64> = const { Cell::new(0) };
+        pub static MESSAGE_KEYS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub fn count(counter: &'static LocalKey<Cell<u64>>) {
+        counter.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    /// Returns (chain steps, message key derivations) since the previous call.
+    pub fn take() -> (u64, u64) {
+        (CHAIN_STEPS.with(Cell::take), MESSAGE_KEYS.with(Cell::take))
     }
 }
 
