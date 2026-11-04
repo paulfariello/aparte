@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::convert::{TryFrom, TryInto};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use aes_gcm::{
@@ -17,7 +16,6 @@ use aes_gcm::{
 };
 use anyhow::{anyhow, Error, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
-use async_trait::async_trait;
 use diesel::prelude::*;
 use diesel::r2d2::{ConnectionManager, Pool};
 use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
@@ -25,6 +23,10 @@ use secrecy::{ExposeSecret, Secret};
 use xmpp_parsers::jid::BareJid;
 
 use crate::account::{Account, Password};
+use crate::omemo::{
+    CryptoStore, IdentityKey, IdentityKeyPair, PreKeyId, PreKeyRecord, ProtocolAddress,
+    Result as OmemoResult, SessionRecord, SignedPreKeyId, SignedPreKeyRecord,
+};
 
 const NONCE_LEN: usize = 12;
 const DEK_LEN: usize = 32;
@@ -380,36 +382,36 @@ impl Storage {
         &self,
         account: &Account,
         contact: &BareJid,
-    ) -> Result<Vec<libsignal_protocol::IdentityKey>> {
+    ) -> Result<Vec<IdentityKey>> {
         use schema::omemo_identity;
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        let mut conn = self.pool.get()?;
 
         Ok(omemo_identity::table
             .filter(omemo_identity::account.eq(account.to_string()))
             .filter(omemo_identity::user_id.eq(contact.to_string()))
             .get_results(&mut conn)?
             .into_iter()
-            .filter_map(|identity: OmemoIdentity| {
-                libsignal_protocol::IdentityKey::decode(&identity.identity).ok()
-            })
+            .filter_map(|identity: OmemoIdentity| IdentityKey::decode(&identity.identity).ok())
             .collect())
     }
 
-    pub fn get_omemo_identity_key_pair(
+    pub fn get_omemo_identity_key_pair(&self, account: &Account) -> Result<IdentityKeyPair> {
+        log::debug!("Get own identity key pair");
+        Ok(self
+            .get_omemo_identity_key_pair_and_registration_id(account)?
+            .0)
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn get_omemo_identity_key_pair_and_registration_id(
         &self,
         account: &Account,
-    ) -> Result<libsignal_protocol::IdentityKeyPair> {
-        log::debug!("Get own identity key pair");
-        let identity = self
+    ) -> Result<(IdentityKeyPair, u32)> {
+        let (id, identity) = self
             .get_omemo_own_device(account)?
-            .and_then(|device| device.identity)
+            .and_then(|device| Some((device.id, device.identity?)))
             .ok_or(anyhow!("Missing own device identity"))?;
-        Ok(libsignal_protocol::IdentityKeyPair::try_from(
-            identity.as_ref(),
-        )?)
+        Ok((IdentityKeyPair::try_from(identity.as_ref())?, id as u32))
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -423,28 +425,52 @@ impl Storage {
     pub fn save_omemo_identity(
         &mut self,
         account: &Account,
-        address: &libsignal_protocol::ProtocolAddress,
-        identity: &libsignal_protocol::IdentityKey,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
     ) -> Result<bool> {
-        use schema::omemo_identity;
         log::debug!("Save {address}'s identity");
-        // The return value represents whether an existing identity was replaced (`Ok(true)`). If it is
-        // new or hasn't changed, the return value should be `Ok(false)`.
-        let ret = if let Some(stored) = self.get_omemo_identity(account, address)? {
-            &stored != identity
-        } else {
-            false
+        let replaced = match self.get_omemo_identity(account, address)? {
+            Some(stored) if &stored == identity => return Ok(false),
+            Some(_) => true,
+            None => false,
         };
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        self.upsert_omemo_identity(account, address, identity)?;
+        Ok(replaced)
+    }
+
+    /// Trust on first use with a single read: saves `identity` only when no identity
+    /// is stored yet, and reports it untrusted when a different one is.
+    pub fn save_omemo_identity_if_trusted(
+        &mut self,
+        account: &Account,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Result<bool> {
+        log::debug!("Save {address}'s identity if trusted");
+        match self.get_omemo_identity(account, address)? {
+            Some(stored) => Ok(&stored == identity),
+            None => {
+                self.upsert_omemo_identity(account, address, identity)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn upsert_omemo_identity(
+        &mut self,
+        account: &Account,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Result<()> {
+        use schema::omemo_identity;
+        let mut conn = self.pool.get()?;
+        let bytes = identity.serialize();
         diesel::insert_into(omemo_identity::table)
             .values((
                 omemo_identity::account.eq(account.to_string()),
                 omemo_identity::user_id.eq(address.name()),
                 omemo_identity::device_id.eq(i64::from(u32::from(address.device_id()))),
-                omemo_identity::identity.eq(identity.serialize().to_vec()),
+                omemo_identity::identity.eq(&bytes[..]),
             ))
             .on_conflict((
                 omemo_identity::account,
@@ -452,18 +478,16 @@ impl Storage {
                 omemo_identity::device_id,
             ))
             .do_update()
-            .set(omemo_identity::identity.eq(identity.serialize().to_vec()))
+            .set(omemo_identity::identity.eq(&bytes[..]))
             .execute(&mut conn)?;
-
-        Ok(ret)
+        Ok(())
     }
 
     pub fn is_omemo_trusted_identity(
         &self,
         account: &Account,
-        address: &libsignal_protocol::ProtocolAddress,
-        identity: &libsignal_protocol::IdentityKey,
-        _direction: libsignal_protocol::Direction,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
     ) -> Result<bool> {
         log::debug!("Is {address}'s identity trusted?");
         Ok(match self.get_omemo_identity(account, address)? {
@@ -476,14 +500,11 @@ impl Storage {
     pub fn get_omemo_identity(
         &self,
         account: &Account,
-        address: &libsignal_protocol::ProtocolAddress,
-    ) -> Result<Option<libsignal_protocol::IdentityKey>> {
+        address: &ProtocolAddress,
+    ) -> Result<Option<IdentityKey>> {
         use schema::omemo_identity;
         log::debug!("Get {address}'s identity");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        let mut conn = self.pool.get()?;
 
         Ok(omemo_identity::table
             .filter(omemo_identity::account.eq(account.to_string()))
@@ -491,23 +512,18 @@ impl Storage {
             .filter(omemo_identity::device_id.eq(i64::from(u32::from(address.device_id()))))
             .first(&mut conn)
             .optional()?
-            .map(|identity: OmemoIdentity| {
-                libsignal_protocol::IdentityKey::decode(&identity.identity)
-            })
+            .map(|identity: OmemoIdentity| IdentityKey::decode(&identity.identity))
             .transpose()?)
     }
 
     pub fn load_omemo_session(
         &self,
         account: &Account,
-        address: &libsignal_protocol::ProtocolAddress,
-    ) -> Result<Option<libsignal_protocol::SessionRecord>> {
+        address: &ProtocolAddress,
+    ) -> Result<Option<SessionRecord>> {
         use schema::omemo_session;
         log::debug!("Load session for {address}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        let mut conn = self.pool.get()?;
 
         Ok(omemo_session::table
             .filter(omemo_session::account.eq(account.to_string()))
@@ -515,30 +531,26 @@ impl Storage {
             .filter(omemo_session::device_id.eq(i64::from(u32::from(address.device_id()))))
             .first(&mut conn)
             .optional()?
-            .map(|session: OmemoSession| {
-                libsignal_protocol::SessionRecord::deserialize(&session.session)
-            })
+            .map(|session: OmemoSession| SessionRecord::deserialize(&session.session))
             .transpose()?)
     }
 
     pub fn store_omemo_session(
         &mut self,
         account: &Account,
-        address: &libsignal_protocol::ProtocolAddress,
-        session: &libsignal_protocol::SessionRecord,
+        address: &ProtocolAddress,
+        session: &SessionRecord,
     ) -> Result<()> {
         use schema::omemo_session;
         log::debug!("Store session for {address}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        let mut conn = self.pool.get()?;
+        let bytes = session.serialize();
         diesel::insert_into(omemo_session::table)
             .values((
                 omemo_session::account.eq(account.to_string()),
                 omemo_session::user_id.eq(address.name()),
                 omemo_session::device_id.eq(i64::from(u32::from(address.device_id()))),
-                omemo_session::session.eq(session.serialize()?.clone()),
+                omemo_session::session.eq(&bytes[..]),
             ))
             .on_conflict((
                 omemo_session::account,
@@ -546,9 +558,8 @@ impl Storage {
                 omemo_session::device_id,
             ))
             .do_update()
-            .set(omemo_session::session.eq(session.serialize()?.clone()))
-            .execute(&mut conn)
-            .map_err(signal_storage_display_error())?;
+            .set(omemo_session::session.eq(&bytes[..]))
+            .execute(&mut conn)?;
 
         Ok(())
     }
@@ -556,93 +567,74 @@ impl Storage {
     pub fn get_omemo_pre_key(
         &self,
         account: &Account,
-        pre_key_id: libsignal_protocol::PreKeyId,
-    ) -> Result<libsignal_protocol::PreKeyRecord> {
+        pre_key_id: PreKeyId,
+    ) -> Result<PreKeyRecord> {
         use schema::omemo_pre_key;
         log::debug!("Get pre key {pre_key_id}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        let mut conn = self.pool.get()?;
 
-        Ok(omemo_pre_key::table
+        let stored: OmemoPreKey = omemo_pre_key::table
             .filter(omemo_pre_key::account.eq(account.to_string()))
             .filter(omemo_pre_key::pre_key_id.eq(i64::from(u32::from(pre_key_id))))
             .first(&mut conn)
             .optional()?
-            .ok_or_else(signal_storage_empty_error("PreKey not found"))
-            .map(|pre_key: OmemoPreKey| {
-                libsignal_protocol::PreKeyRecord::deserialize(&pre_key.pre_key)
-            })??)
+            .ok_or_else(|| anyhow!("Pre key {pre_key_id} not found"))?;
+        Ok(PreKeyRecord::deserialize(&stored.pre_key)?)
     }
 
-    pub fn get_all_omemo_pre_key(
-        &self,
-        account: &Account,
-    ) -> Result<Vec<libsignal_protocol::PreKeyRecord>> {
+    pub fn get_all_omemo_pre_key(&self, account: &Account) -> Result<Vec<PreKeyRecord>> {
         use schema::omemo_pre_key;
         log::debug!("Get all pre key");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        let mut conn = self.pool.get()?;
 
         Ok(omemo_pre_key::table
             .filter(omemo_pre_key::account.eq(account.to_string()))
             .get_results(&mut conn)?
             .into_iter()
             .filter_map(|pre_key: OmemoPreKey| {
-                libsignal_protocol::PreKeyRecord::deserialize(&pre_key.pre_key).ok()
+                PreKeyRecord::deserialize(&pre_key.pre_key)
+                    .map_err(|err| {
+                        log::warn!(
+                            "Undecodable pre key skipped row={} pre_key_id={} error={err}",
+                            pre_key.pre_key_pk,
+                            pre_key.pre_key_id
+                        )
+                    })
+                    .ok()
             })
             .collect())
     }
 
-    pub fn save_omemo_pre_key(
-        &mut self,
-        account: &Account,
-        pre_key_id: libsignal_protocol::PreKeyId,
-        pre_key: &libsignal_protocol::PreKeyRecord,
-    ) -> Result<()> {
+    pub fn save_omemo_pre_key(&mut self, account: &Account, pre_key: &PreKeyRecord) -> Result<()> {
         use schema::omemo_pre_key;
-        log::debug!("Save pre key {pre_key_id}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        log::debug!("Save pre key {}", pre_key.id);
+        let mut conn = self.pool.get()?;
+        let bytes = pre_key.serialize();
         diesel::insert_into(omemo_pre_key::table)
             .values((
                 omemo_pre_key::account.eq(account.to_string()),
-                omemo_pre_key::pre_key_id.eq(i64::from(u32::from(pre_key_id))),
-                omemo_pre_key::pre_key.eq(pre_key.serialize()?.clone()),
+                omemo_pre_key::pre_key_id.eq(i64::from(u32::from(pre_key.id))),
+                omemo_pre_key::pre_key.eq(&bytes[..]),
             ))
             .on_conflict((omemo_pre_key::account, omemo_pre_key::pre_key_id))
             .do_update()
-            .set(omemo_pre_key::pre_key.eq(pre_key.serialize()?.clone()))
-            .execute(&mut conn)
-            .map_err(signal_storage_display_error())?;
+            .set(omemo_pre_key::pre_key.eq(&bytes[..]))
+            .execute(&mut conn)?;
 
         Ok(())
     }
 
-    pub fn remove_omemo_pre_key(
-        &mut self,
-        account: &Account,
-        pre_key_id: libsignal_protocol::PreKeyId,
-    ) -> Result<()> {
+    pub fn remove_omemo_pre_key(&mut self, account: &Account, pre_key_id: PreKeyId) -> Result<()> {
         use schema::omemo_pre_key;
         log::debug!("Remove pre key {pre_key_id}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        let mut conn = self.pool.get()?;
 
         diesel::delete(
             omemo_pre_key::table
                 .filter(omemo_pre_key::account.eq(account.to_string()))
                 .filter(omemo_pre_key::pre_key_id.eq(i64::from(u32::from(pre_key_id)))),
         )
-        .execute(&mut conn)
-        .map_err(signal_storage_display_error())?;
+        .execute(&mut conn)?;
 
         Ok(())
     }
@@ -650,55 +642,45 @@ impl Storage {
     pub fn get_omemo_signed_pre_key(
         &self,
         account: &Account,
-        signed_pre_key_id: libsignal_protocol::SignedPreKeyId,
-    ) -> Result<libsignal_protocol::SignedPreKeyRecord> {
+        signed_pre_key_id: SignedPreKeyId,
+    ) -> Result<SignedPreKeyRecord> {
         use schema::omemo_signed_pre_key;
         log::debug!("Get signed pre key {signed_pre_key_id}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        let mut conn = self.pool.get()?;
 
-        Ok(omemo_signed_pre_key::table
+        let stored: OmemoSignedPreKey = omemo_signed_pre_key::table
             .filter(omemo_signed_pre_key::account.eq(account.to_string()))
             .filter(
                 omemo_signed_pre_key::signed_pre_key_id.eq(i64::from(u32::from(signed_pre_key_id))),
             )
             .first(&mut conn)
-            .optional()
-            .map_err(signal_storage_display_error())?
-            .ok_or_else(signal_storage_empty_error("PreKey not found"))
-            .map(|signed_pre_key: OmemoSignedPreKey| {
-                libsignal_protocol::SignedPreKeyRecord::deserialize(&signed_pre_key.signed_pre_key)
-            })??)
+            .optional()?
+            .ok_or_else(|| anyhow!("Signed pre key {signed_pre_key_id} not found"))?;
+        Ok(SignedPreKeyRecord::deserialize(&stored.signed_pre_key)?)
     }
 
     pub fn save_omemo_signed_pre_key(
         &mut self,
         account: &Account,
-        signed_pre_key_id: libsignal_protocol::SignedPreKeyId,
-        signed_pre_key: &libsignal_protocol::SignedPreKeyRecord,
+        signed_pre_key: &SignedPreKeyRecord,
     ) -> Result<()> {
         use schema::omemo_signed_pre_key;
-        log::debug!("Save signed pre key {signed_pre_key_id}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
+        log::debug!("Save signed pre key {}", signed_pre_key.id);
+        let mut conn = self.pool.get()?;
+        let bytes = signed_pre_key.serialize();
         diesel::insert_into(omemo_signed_pre_key::table)
             .values((
                 omemo_signed_pre_key::account.eq(account.to_string()),
-                omemo_signed_pre_key::signed_pre_key_id.eq(i64::from(u32::from(signed_pre_key_id))),
-                omemo_signed_pre_key::signed_pre_key.eq(signed_pre_key.serialize()?.clone()),
+                omemo_signed_pre_key::signed_pre_key_id.eq(i64::from(u32::from(signed_pre_key.id))),
+                omemo_signed_pre_key::signed_pre_key.eq(&bytes[..]),
             ))
             .on_conflict((
                 omemo_signed_pre_key::account,
                 omemo_signed_pre_key::signed_pre_key_id,
             ))
             .do_update()
-            .set(omemo_signed_pre_key::signed_pre_key.eq(signed_pre_key.serialize()?.clone()))
-            .execute(&mut conn)
-            .map_err(signal_storage_display_error())?;
+            .set(omemo_signed_pre_key::signed_pre_key.eq(&bytes[..]))
+            .execute(&mut conn)?;
 
         Ok(())
     }
@@ -896,489 +878,387 @@ mod tests {
 
     mod omemo_store {
         use super::*;
-        use futures::executor::block_on;
-        use libsignal_protocol::{
+        use crate::omemo::{
             message_decrypt, message_encrypt, process_prekey_bundle, CiphertextMessage, DeviceId,
-            IdentityKeyPair, IdentityKeyStore, InMemSignalProtocolStore, KeyPair, PreKeyBundle,
-            PreKeyRecord, PreKeyStore, ProtocolAddress, SessionStore, SignedPreKeyRecord,
-            SignedPreKeyStore,
+            KeyPair, PreKeyBundle,
         };
         use rand::thread_rng;
 
-        const OWN_DEVICE: u32 = 4242;
-        const ALICE_DEVICE: u32 = 7;
+        const FIXED_TIMESTAMP: u64 = 1_700_000_000;
 
-        fn own_account() -> Account {
-            Account::from_str("bob@example.org/aparte_AAAAA").unwrap()
-        }
-
-        fn alice_address() -> ProtocolAddress {
-            ProtocolAddress::new(
-                "alice@example.org".to_string(),
-                DeviceId::from(ALICE_DEVICE),
-            )
-        }
-
-        fn own_address() -> ProtocolAddress {
-            ProtocolAddress::new("bob@example.org".to_string(), DeviceId::from(OWN_DEVICE))
-        }
-
-        struct Provisioned {
-            signal: SignalStorage,
+        struct Device {
+            omemo: OmemoStorage,
             _file: tempfile::NamedTempFile,
+            address: ProtocolAddress,
             identity: IdentityKeyPair,
             signed_pre_key: KeyPair,
             signature: Vec<u8>,
             pre_key: KeyPair,
         }
 
-        fn provision() -> Provisioned {
+        fn provision(jid: &str, device_id: u32) -> Device {
             let (mut storage, file) = make_storage();
-            let account = own_account();
+            let account = Account::from_str(&format!("{jid}/aparte_AAAAA")).unwrap();
             let mut rng = thread_rng();
             let identity = IdentityKeyPair::generate(&mut rng);
             storage
-                .set_omemo_current_device(&account, OWN_DEVICE, identity.serialize().to_vec())
+                .set_omemo_current_device(&account, device_id, identity.serialize().to_vec())
                 .unwrap();
-            let mut signal = SignalStorage::new(account, storage);
+            let mut omemo = OmemoStorage::new(account, storage);
 
             let pre_key = KeyPair::generate(&mut rng);
-            block_on(signal.save_pre_key(1.into(), &PreKeyRecord::new(1.into(), &pre_key), None))
+            omemo
+                .save_pre_key(&PreKeyRecord {
+                    id: 1.into(),
+                    key_pair: pre_key.clone(),
+                })
                 .unwrap();
-            let signed_pre_key = KeyPair::generate(&mut rng);
-            let signature = identity
-                .private_key()
-                .calculate_signature(&signed_pre_key.public_key.serialize(), &mut rng)
-                .unwrap()
-                .to_vec();
-            block_on(signal.save_signed_pre_key(
-                0.into(),
-                &SignedPreKeyRecord::new(0.into(), 1_700_000_000, &signed_pre_key, &signature),
-                None,
-            ))
-            .unwrap();
+            let signed =
+                SignedPreKeyRecord::generate(0.into(), FIXED_TIMESTAMP, &identity, &mut rng);
+            omemo.save_signed_pre_key(&signed).unwrap();
 
-            Provisioned {
-                signal,
+            Device {
+                omemo,
                 _file: file,
+                address: ProtocolAddress::new(jid.to_string(), DeviceId::from(device_id)),
                 identity,
-                signed_pre_key,
-                signature,
+                signed_pre_key: signed.key_pair,
+                signature: signed.signature,
                 pre_key,
             }
         }
 
-        fn alice() -> InMemSignalProtocolStore {
-            InMemSignalProtocolStore::new(
-                IdentityKeyPair::generate(&mut thread_rng()),
-                ALICE_DEVICE,
-            )
-            .unwrap()
+        fn bundle_of(device: &Device) -> PreKeyBundle {
+            PreKeyBundle {
+                pre_key: Some((1.into(), device.pre_key.public_key)),
+                signed_pre_key_id: 0.into(),
+                signed_pre_key_public: device.signed_pre_key.public_key,
+                signed_pre_key_signature: device.signature.clone(),
+                identity_key: *device.identity.identity_key(),
+            }
         }
 
-        fn bundle_of(p: &Provisioned) -> PreKeyBundle {
-            PreKeyBundle::new(
-                0,
-                OWN_DEVICE.into(),
-                Some((1.into(), p.pre_key.public_key)),
-                0.into(),
-                p.signed_pre_key.public_key,
-                p.signature.clone(),
-                *p.identity.identity_key(),
-            )
-            .unwrap()
-        }
-
-        fn alice_encrypt(
-            alice: &mut InMemSignalProtocolStore,
-            plaintext: &[u8],
-        ) -> CiphertextMessage {
-            block_on(message_encrypt(
-                plaintext,
-                &own_address(),
-                &mut alice.session_store,
-                &mut alice.identity_store,
-                None,
-            ))
-            .unwrap()
-        }
-
-        fn own_decrypt(
-            signal: &SignalStorage,
-            message: &CiphertextMessage,
-        ) -> Result<Vec<u8>, libsignal_protocol::SignalProtocolError> {
-            let (mut sessions, mut identities, mut pre_keys, mut signed_pre_keys) = (
-                signal.clone(),
-                signal.clone(),
-                signal.clone(),
-                signal.clone(),
-            );
-            block_on(message_decrypt(
-                message,
-                &alice_address(),
-                &mut sessions,
-                &mut identities,
-                &mut pre_keys,
-                &mut signed_pre_keys,
+        fn start_session(from: &mut Device, to: &Device) {
+            process_prekey_bundle(
+                &to.address,
+                &mut from.omemo,
+                &bundle_of(to),
                 &mut thread_rng(),
-                None,
-            ))
+            )
+            .unwrap();
+        }
+
+        fn encrypt(from: &mut Device, to: &Device, plaintext: &[u8]) -> CiphertextMessage {
+            message_encrypt(plaintext, &to.address, &mut from.omemo).unwrap()
+        }
+
+        fn decrypt(
+            to: &mut Device,
+            from: &Device,
+            message: &CiphertextMessage,
+        ) -> OmemoResult<Vec<u8>> {
+            message_decrypt(message, &from.address, &mut to.omemo, &mut thread_rng())
+                .map(|(plaintext, _)| plaintext)
+        }
+
+        fn devices() -> (Device, Device) {
+            (
+                provision("alice@example.org", 7),
+                provision("bob@example.org", 4242),
+            )
         }
 
         #[test]
         fn own_identity_key_pair_roundtrips_through_storage() {
-            let p = provision();
-            let stored = block_on(p.signal.get_identity_key_pair(None)).unwrap();
-            assert_eq!(stored.serialize(), p.identity.serialize());
-            assert_eq!(
-                block_on(p.signal.get_local_registration_id(None)).unwrap(),
-                OWN_DEVICE
-            );
+            let (_, bob) = devices();
+            let stored = bob.omemo.get_identity_key_pair().unwrap();
+            assert_eq!(stored.serialize(), bob.identity.serialize());
+            assert_eq!(bob.omemo.get_local_registration_id().unwrap(), 4242);
+            let (pair, registration_id) = bob
+                .omemo
+                .get_identity_key_pair_and_registration_id()
+                .unwrap();
+            assert_eq!(pair.serialize(), bob.identity.serialize());
+            assert_eq!(registration_id, 4242);
         }
 
         #[test]
         fn remote_identity_is_stored_and_trusted_on_first_use_only() {
-            let mut p = provision();
+            let (alice, mut bob) = devices();
             let first = *IdentityKeyPair::generate(&mut thread_rng()).identity_key();
             let other = *IdentityKeyPair::generate(&mut thread_rng()).identity_key();
-            let address = alice_address();
-            let direction = || libsignal_protocol::Direction::Receiving;
+            let address = &alice.address;
 
-            assert!(block_on(
-                p.signal
-                    .is_trusted_identity(&address, &first, direction(), None)
-            )
-            .unwrap());
-            assert!(!block_on(p.signal.save_identity(&address, &first, None)).unwrap());
+            assert!(bob.omemo.is_trusted_identity(address, &first).unwrap());
+            assert!(!bob.omemo.save_identity(address, &first).unwrap());
             assert_eq!(
-                block_on(p.signal.get_identity(&address, None)).unwrap(),
+                bob.omemo
+                    .storage
+                    .get_omemo_identity(&bob.omemo.account, address)
+                    .unwrap(),
                 Some(first)
             );
-            assert!(block_on(
-                p.signal
-                    .is_trusted_identity(&address, &first, direction(), None)
-            )
-            .unwrap());
-            assert!(!block_on(
-                p.signal
-                    .is_trusted_identity(&address, &other, direction(), None)
-            )
-            .unwrap());
-            assert!(block_on(p.signal.save_identity(&address, &other, None)).unwrap());
+            assert!(bob.omemo.is_trusted_identity(address, &first).unwrap());
+            assert!(!bob.omemo.is_trusted_identity(address, &other).unwrap());
+            assert!(bob.omemo.save_identity(address, &other).unwrap());
             assert_eq!(
-                block_on(p.signal.get_identity(&address, None)).unwrap(),
+                bob.omemo
+                    .storage
+                    .get_omemo_identity(&bob.omemo.account, address)
+                    .unwrap(),
                 Some(other)
             );
         }
 
         #[test]
-        fn pre_key_and_signed_pre_key_roundtrip_through_storage() {
-            let p = provision();
-            let pre_key = block_on(p.signal.get_pre_key(1.into(), None)).unwrap();
-            assert_eq!(pre_key.public_key().unwrap(), p.pre_key.public_key);
-            assert_eq!(
-                pre_key.private_key().unwrap().serialize(),
-                p.pre_key.private_key.serialize()
-            );
-            assert_eq!(
-                p.signal
+        fn identity_is_saved_if_trusted_on_first_use_only() {
+            let (alice, mut bob) = devices();
+            let first = *IdentityKeyPair::generate(&mut thread_rng()).identity_key();
+            let other = *IdentityKeyPair::generate(&mut thread_rng()).identity_key();
+            let address = &alice.address;
+            let stored = |bob: &Device| {
+                bob.omemo
                     .storage
-                    .get_all_omemo_pre_key(&own_account())
+                    .get_omemo_identity(&bob.omemo.account, address)
+                    .unwrap()
+            };
+
+            assert!(bob.omemo.save_identity_if_trusted(address, &first).unwrap());
+            assert_eq!(stored(&bob), Some(first));
+            assert!(bob.omemo.save_identity_if_trusted(address, &first).unwrap());
+            assert!(!bob.omemo.save_identity_if_trusted(address, &other).unwrap());
+            assert_eq!(stored(&bob), Some(first));
+        }
+
+        #[test]
+        fn pre_key_and_signed_pre_key_roundtrip_through_storage() {
+            let (_, bob) = devices();
+            let pre_key = bob.omemo.get_pre_key(1.into()).unwrap();
+            assert_eq!(pre_key.key_pair.public_key, bob.pre_key.public_key);
+            assert_eq!(
+                pre_key.key_pair.private_key.serialize(),
+                bob.pre_key.private_key.serialize()
+            );
+            let account = bob.omemo.account.clone();
+            assert_eq!(
+                bob.omemo
+                    .storage
+                    .get_all_omemo_pre_key(&account)
                     .unwrap()
                     .len(),
                 1
             );
 
-            let signed = block_on(p.signal.get_signed_pre_key(0.into(), None)).unwrap();
-            assert_eq!(signed.public_key().unwrap(), p.signed_pre_key.public_key);
-            assert_eq!(signed.signature().unwrap(), p.signature);
-            assert_eq!(signed.timestamp().unwrap(), 1_700_000_000);
+            let signed = bob.omemo.get_signed_pre_key(0.into()).unwrap();
+            assert_eq!(signed.key_pair.public_key, bob.signed_pre_key.public_key);
+            assert_eq!(signed.signature, bob.signature);
+            assert_eq!(signed.timestamp, FIXED_TIMESTAMP);
         }
 
         #[test]
-        fn removed_pre_key_is_gone_and_flagged() {
-            let mut p = provision();
-            block_on(p.signal.remove_pre_key(1.into(), None)).unwrap();
-            assert!(block_on(p.signal.get_pre_key(1.into(), None)).is_err());
-            assert!(p
-                .signal
-                .deleted_pre_keys
-                .load(std::sync::atomic::Ordering::SeqCst));
+        fn removed_pre_key_is_gone() {
+            let (_, mut bob) = devices();
+            bob.omemo.remove_pre_key(1.into()).unwrap();
+            assert!(bob.omemo.get_pre_key(1.into()).is_err());
         }
 
         #[test]
         fn incoming_prekey_message_establishes_a_persisted_session() {
-            let p = provision();
-            let mut alice = alice();
-            block_on(process_prekey_bundle(
-                &own_address(),
-                &mut alice.session_store,
-                &mut alice.identity_store,
-                &bundle_of(&p),
-                &mut thread_rng(),
-                None,
-            ))
-            .unwrap();
+            let (mut alice, mut bob) = devices();
+            start_session(&mut alice, &bob);
 
-            let first = alice_encrypt(&mut alice, b"hello bob");
-            assert_eq!(own_decrypt(&p.signal, &first).unwrap(), b"hello bob");
+            let first = encrypt(&mut alice, &bob, b"hello bob");
+            assert_eq!(decrypt(&mut bob, &alice, &first).unwrap(), b"hello bob");
 
-            assert!(block_on(p.signal.get_pre_key(1.into(), None)).is_err());
-            assert!(block_on(p.signal.load_session(&alice_address(), None))
+            assert!(bob.omemo.get_pre_key(1.into()).is_err());
+            assert!(bob.omemo.load_session(&alice.address).unwrap().is_some());
+            assert!(bob
+                .omemo
+                .storage
+                .get_omemo_identity(&bob.omemo.account, &alice.address)
                 .unwrap()
                 .is_some());
-            assert!(block_on(p.signal.get_identity(&alice_address(), None))
-                .unwrap()
-                .is_some());
+        }
+
+        fn write_raw_session(device: &Device, remote: &ProtocolAddress, bytes: &[u8]) {
+            use schema::omemo_session;
+            let mut conn = device.omemo.storage.pool.get().unwrap();
+            diesel::insert_into(omemo_session::table)
+                .values((
+                    omemo_session::account.eq(device.omemo.account.to_string()),
+                    omemo_session::user_id.eq(remote.name()),
+                    omemo_session::device_id.eq(i64::from(u32::from(remote.device_id()))),
+                    omemo_session::session.eq(bytes),
+                ))
+                .execute(&mut conn)
+                .unwrap();
+        }
+
+        fn write_raw_pre_key(device: &Device, pre_key_id: i64, bytes: &[u8]) {
+            use schema::omemo_pre_key;
+            let mut conn = device.omemo.storage.pool.get().unwrap();
+            diesel::insert_into(omemo_pre_key::table)
+                .values((
+                    omemo_pre_key::account.eq(device.omemo.account.to_string()),
+                    omemo_pre_key::pre_key_id.eq(pre_key_id),
+                    omemo_pre_key::pre_key.eq(bytes),
+                ))
+                .execute(&mut conn)
+                .unwrap();
+        }
+
+        #[test]
+        fn undecodable_session_is_reported_as_invalid_state() {
+            let (alice, bob) = devices();
+            write_raw_session(&bob, &alice.address, &[0xFF; 8]);
+            let err = bob.omemo.load_session(&alice.address).err().unwrap();
+            assert!(
+                err.to_string().starts_with("invalid session state"),
+                "{}",
+                err
+            );
+        }
+
+        #[test]
+        fn incoming_prekey_message_replaces_an_undecodable_session() {
+            let (mut alice, mut bob) = devices();
+            write_raw_session(&bob, &alice.address, &[0xFF; 8]);
+            start_session(&mut alice, &bob);
+
+            let first = encrypt(&mut alice, &bob, b"hello bob");
+            assert_eq!(decrypt(&mut bob, &alice, &first).unwrap(), b"hello bob");
+            assert!(bob.omemo.load_session(&alice.address).unwrap().is_some());
+        }
+
+        #[test]
+        fn undecodable_pre_key_rows_are_skipped() {
+            let (_, bob) = devices();
+            write_raw_pre_key(&bob, 2, &[0xFF; 8]);
+            let account = bob.omemo.account.clone();
+            let pre_keys = bob.omemo.storage.get_all_omemo_pre_key(&account).unwrap();
+            assert_eq!(pre_keys.len(), 1);
+            assert_eq!(pre_keys[0].key_pair.public_key, bob.pre_key.public_key);
         }
 
         #[test]
         fn conversation_continues_after_reopening_storage() {
-            let p = provision();
-            let mut alice = alice();
-            block_on(process_prekey_bundle(
-                &own_address(),
-                &mut alice.session_store,
-                &mut alice.identity_store,
-                &bundle_of(&p),
-                &mut thread_rng(),
-                None,
-            ))
-            .unwrap();
-            let first = alice_encrypt(&mut alice, b"one");
-            own_decrypt(&p.signal, &first).unwrap();
+            let (mut alice, mut bob) = devices();
+            start_session(&mut alice, &bob);
+            let first = encrypt(&mut alice, &bob, b"one");
+            decrypt(&mut bob, &alice, &first).unwrap();
 
-            let reopened = SignalStorage::new(own_account(), p.signal.storage.clone());
-            let mut bob_sessions = reopened.clone();
-            let mut bob_identities = reopened.clone();
-            let reply = block_on(message_encrypt(
-                b"two",
-                &alice_address(),
-                &mut bob_sessions,
-                &mut bob_identities,
-                None,
-            ))
-            .unwrap();
-            let decrypted = block_on(message_decrypt(
-                &reply,
-                &own_address(),
-                &mut alice.session_store,
-                &mut alice.identity_store,
-                &mut alice.pre_key_store,
-                &mut alice.signed_pre_key_store,
-                &mut thread_rng(),
-                None,
-            ))
-            .unwrap();
-            assert_eq!(decrypted, b"two");
+            let account = bob.omemo.account.clone();
+            bob.omemo = OmemoStorage::new(account, bob.omemo.storage.clone());
 
-            let third = alice_encrypt(&mut alice, b"three");
-            assert!(matches!(third, CiphertextMessage::SignalMessage(_)));
-            assert_eq!(own_decrypt(&reopened, &third).unwrap(), b"three");
+            let reply = encrypt(&mut bob, &alice, b"two");
+            assert_eq!(decrypt(&mut alice, &bob, &reply).unwrap(), b"two");
+
+            let third = encrypt(&mut alice, &bob, b"three");
+            assert!(matches!(third, CiphertextMessage::RatchetMessage(_)));
+            assert_eq!(decrypt(&mut bob, &alice, &third).unwrap(), b"three");
         }
     }
 }
-
-fn signal_storage_error<T>(
-    str: &'static str,
-) -> impl Fn(T) -> libsignal_protocol::error::SignalProtocolError
-where
-    T: std::error::Error + Send + Sync + std::panic::UnwindSafe + 'static,
-{
-    move |e: T| {
-        libsignal_protocol::error::SignalProtocolError::ApplicationCallbackError(str, Box::new(e))
-    }
-}
-
-fn signal_storage_display_error<T>() -> impl Fn(T) -> libsignal_protocol::error::SignalProtocolError
-where
-    T: std::fmt::Display,
-{
-    move |e: T| {
-        libsignal_protocol::error::SignalProtocolError::ApplicationCallbackError(
-            "Storage Error",
-            Box::new(UnwindSafeResultError(format!("{e}"))),
-        )
-    }
-}
-
-fn signal_storage_empty_error(
-    str: &'static str,
-) -> impl Fn() -> libsignal_protocol::error::SignalProtocolError {
-    move || {
-        libsignal_protocol::error::SignalProtocolError::ApplicationCallbackError(
-            str,
-            Box::new(UnwindSafeResultError(String::new())),
-        )
-    }
-}
-
-#[derive(Debug)]
-struct UnwindSafeResultError(String);
-
-impl std::fmt::Display for UnwindSafeResultError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::error::Error for UnwindSafeResultError {}
 
 #[derive(Clone)]
-pub struct SignalStorage {
+pub struct OmemoStorage {
     pub account: Account,
     pub storage: Storage,
-    pub deleted_pre_keys: Arc<AtomicBool>,
 }
 
-impl SignalStorage {
+impl OmemoStorage {
     pub fn new(account: Account, storage: Storage) -> Self {
-        Self {
-            account,
-            storage,
-            deleted_pre_keys: Arc::new(AtomicBool::new(false)),
-        }
+        Self { account, storage }
     }
 }
 
-#[async_trait(?Send)]
-impl libsignal_protocol::IdentityKeyStore for SignalStorage {
-    async fn get_identity_key_pair(
-        &self,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<libsignal_protocol::IdentityKeyPair> {
-        self.storage
-            .get_omemo_identity_key_pair(&self.account)
-            .map_err(signal_storage_display_error())
+impl CryptoStore for OmemoStorage {
+    fn get_identity_key_pair(&self) -> OmemoResult<IdentityKeyPair> {
+        Ok(self.storage.get_omemo_identity_key_pair(&self.account)?)
     }
 
-    async fn get_local_registration_id(
-        &self,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<u32> {
-        log::debug!("Get local registration id");
-        self.storage
-            .get_omemo_local_registration_id(&self.account)
-            .map_err(signal_storage_display_error())
+    fn get_local_registration_id(&self) -> OmemoResult<u32> {
+        Ok(self
+            .storage
+            .get_omemo_local_registration_id(&self.account)?)
     }
 
-    async fn save_identity(
+    fn get_identity_key_pair_and_registration_id(&self) -> OmemoResult<(IdentityKeyPair, u32)> {
+        Ok(self
+            .storage
+            .get_omemo_identity_key_pair_and_registration_id(&self.account)?)
+    }
+
+    fn save_identity(
         &mut self,
-        address: &libsignal_protocol::ProtocolAddress,
-        identity: &libsignal_protocol::IdentityKey,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<bool> {
-        self.storage
-            .save_omemo_identity(&self.account, address, identity)
-            .map_err(signal_storage_display_error())
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> OmemoResult<bool> {
+        Ok(self
+            .storage
+            .save_omemo_identity(&self.account, address, identity)?)
     }
 
-    async fn is_trusted_identity(
+    fn is_trusted_identity(
         &self,
-        address: &libsignal_protocol::ProtocolAddress,
-        identity: &libsignal_protocol::IdentityKey,
-        _direction: libsignal_protocol::Direction,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<bool> {
-        self.storage
-            .is_omemo_trusted_identity(&self.account, address, identity, _direction)
-            .map_err(signal_storage_display_error())
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> OmemoResult<bool> {
+        Ok(self
+            .storage
+            .is_omemo_trusted_identity(&self.account, address, identity)?)
     }
 
-    async fn get_identity(
-        &self,
-        address: &libsignal_protocol::ProtocolAddress,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<Option<libsignal_protocol::IdentityKey>> {
-        self.storage
-            .get_omemo_identity(&self.account, address)
-            .map_err(signal_storage_display_error())
-    }
-}
-
-#[async_trait(?Send)]
-impl libsignal_protocol::SessionStore for SignalStorage {
-    async fn load_session(
-        &self,
-        address: &libsignal_protocol::ProtocolAddress,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<Option<libsignal_protocol::SessionRecord>> {
-        self.storage
-            .load_omemo_session(&self.account, address)
-            .map_err(signal_storage_display_error())
-    }
-
-    async fn store_session(
+    fn save_identity_if_trusted(
         &mut self,
-        address: &libsignal_protocol::ProtocolAddress,
-        session: &libsignal_protocol::SessionRecord,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<()> {
-        self.storage
-            .store_omemo_session(&self.account, address, session)
-            .map_err(signal_storage_display_error())
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> OmemoResult<bool> {
+        Ok(self
+            .storage
+            .save_omemo_identity_if_trusted(&self.account, address, identity)?)
     }
-}
 
-#[async_trait(?Send)]
-impl libsignal_protocol::PreKeyStore for SignalStorage {
-    async fn get_pre_key(
+    fn load_session(&self, address: &ProtocolAddress) -> OmemoResult<Option<SessionRecord>> {
+        Ok(self.storage.load_omemo_session(&self.account, address)?)
+    }
+
+    fn store_session(
+        &mut self,
+        address: &ProtocolAddress,
+        session: &SessionRecord,
+    ) -> OmemoResult<()> {
+        Ok(self
+            .storage
+            .store_omemo_session(&self.account, address, session)?)
+    }
+
+    fn get_pre_key(&self, pre_key_id: PreKeyId) -> OmemoResult<PreKeyRecord> {
+        Ok(self.storage.get_omemo_pre_key(&self.account, pre_key_id)?)
+    }
+
+    fn save_pre_key(&mut self, pre_key: &PreKeyRecord) -> OmemoResult<()> {
+        Ok(self.storage.save_omemo_pre_key(&self.account, pre_key)?)
+    }
+
+    fn remove_pre_key(&mut self, pre_key_id: PreKeyId) -> OmemoResult<()> {
+        Ok(self
+            .storage
+            .remove_omemo_pre_key(&self.account, pre_key_id)?)
+    }
+
+    fn get_signed_pre_key(
         &self,
-        pre_key_id: libsignal_protocol::PreKeyId,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<libsignal_protocol::PreKeyRecord> {
-        self.storage
-            .get_omemo_pre_key(&self.account, pre_key_id)
-            .map_err(signal_storage_display_error())
+        signed_pre_key_id: SignedPreKeyId,
+    ) -> OmemoResult<SignedPreKeyRecord> {
+        Ok(self
+            .storage
+            .get_omemo_signed_pre_key(&self.account, signed_pre_key_id)?)
     }
 
-    async fn save_pre_key(
-        &mut self,
-        pre_key_id: libsignal_protocol::PreKeyId,
-        pre_key: &libsignal_protocol::PreKeyRecord,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<()> {
-        self.storage
-            .save_omemo_pre_key(&self.account, pre_key_id, pre_key)
-            .map_err(signal_storage_display_error())
-    }
-
-    async fn remove_pre_key(
-        &mut self,
-        pre_key_id: libsignal_protocol::PreKeyId,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<()> {
-        self.storage
-            .remove_omemo_pre_key(&self.account, pre_key_id)
-            .map_err(signal_storage_display_error())?;
-
-        self.deleted_pre_keys
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-
-        Ok(())
-    }
-}
-
-#[async_trait(?Send)]
-impl libsignal_protocol::SignedPreKeyStore for SignalStorage {
-    async fn get_signed_pre_key(
-        &self,
-        signed_pre_key_id: libsignal_protocol::SignedPreKeyId,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<libsignal_protocol::SignedPreKeyRecord> {
-        self.storage
-            .get_omemo_signed_pre_key(&self.account, signed_pre_key_id)
-            .map_err(signal_storage_display_error())
-    }
-
-    async fn save_signed_pre_key(
-        &mut self,
-        signed_pre_key_id: libsignal_protocol::SignedPreKeyId,
-        signed_pre_key: &libsignal_protocol::SignedPreKeyRecord,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<()> {
-        self.storage
-            .save_omemo_signed_pre_key(&self.account, signed_pre_key_id, signed_pre_key)
-            .map_err(signal_storage_display_error())
+    fn save_signed_pre_key(&mut self, signed_pre_key: &SignedPreKeyRecord) -> OmemoResult<()> {
+        Ok(self
+            .storage
+            .save_omemo_signed_pre_key(&self.account, signed_pre_key)?)
     }
 }

@@ -13,11 +13,7 @@ use aes_gcm::{
     Aes128Gcm,
 };
 use anyhow::{anyhow, Context, Result};
-use futures::future::FutureExt;
 use itertools::Itertools;
-use libsignal_protocol::{
-    process_prekey_bundle, CiphertextMessage, IdentityKey, PreKeyBundle, ProtocolAddress, PublicKey,
-};
 use rand::{random, seq::SliceRandom, thread_rng};
 use tokio_xmpp::IqResponse;
 
@@ -44,12 +40,12 @@ use crate::message::Message;
 use crate::mods::conversation::ConversationMod;
 use crate::mods::disco::DiscoMod;
 use crate::mods::ui::UIMod;
-use crate::storage::{OmemoOwnDevice, SignalStorage, Storage};
-
-use libsignal_protocol::{
-    message_decrypt, message_encrypt, IdentityKeyPair, IdentityKeyStore, KeyPair, PreKeyStore,
-    SignedPreKeyStore,
+use crate::omemo::{
+    message_decrypt, message_encrypt, process_prekey_bundle, CiphertextMessage, CryptoStore,
+    IdentityKey, IdentityKeyPair, KeyPair, PreKeyBundle, PreKeyId, PreKeyRecord, ProtocolAddress,
+    PublicKey, SignedPreKeyId, SignedPreKeyRecord,
 };
+use crate::storage::{OmemoContactDevice, OmemoOwnDevice, OmemoStorage, Storage};
 
 const KEY_SIZE: usize = 16;
 const MAC_SIZE: usize = 16;
@@ -229,14 +225,14 @@ pub enum OmemoEvent {
 struct OmemoEngine {
     account: Account,
     contact: BareJid,
-    signal_storage: SignalStorage,
+    omemo_storage: OmemoStorage,
 }
 
 impl OmemoEngine {
-    fn new(account: &Account, signal_storage: SignalStorage, contact: &BareJid) -> Self {
+    fn new(account: &Account, omemo_storage: OmemoStorage, contact: &BareJid) -> Self {
         Self {
             account: account.clone(),
-            signal_storage,
+            omemo_storage,
             contact: contact.clone(),
         }
     }
@@ -282,41 +278,32 @@ impl OmemoEngine {
             .choose(&mut thread_rng())
             .ok_or(anyhow!("No prekey in bundle"))?;
 
-        let prekey_bundle = PreKeyBundle::new(
-            0, // registration_id: u32,
-            device_id.into(),
-            Some((
+        let prekey_bundle = PreKeyBundle {
+            pre_key: Some((
                 prekey.pre_key_id.into(),
                 PublicKey::deserialize(&prekey.data)?,
             )),
             signed_pre_key_id,
-            signed_pre_key,
-            signed_pre_key_signature.clone(),
+            signed_pre_key_public: signed_pre_key,
+            signed_pre_key_signature: signed_pre_key_signature.clone(),
             identity_key,
-        )?;
+        };
 
         log::info!(
             "Blind trust of {address}: {}",
             fingerprint(identity_key.public_key())
         );
 
-        self.signal_storage
-            .save_identity(&address, &identity_key, None)
-            .now_or_never()
-            .ok_or(anyhow!("Cannot trust {address}"))??;
+        self.omemo_storage.save_identity(&address, &identity_key)?;
 
         log::debug!("Process {address}'s bundle");
 
         process_prekey_bundle(
             &address,
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
+            &mut self.omemo_storage,
             &prekey_bundle,
             &mut thread_rng(),
-            None,
-        )
-        .now_or_never()
-        .ok_or(anyhow!("Cannot start session with {device_id}"))??;
+        )?;
 
         Ok(())
     }
@@ -324,6 +311,30 @@ impl OmemoEngine {
     fn sync_bundle(&self, aparte: &Aparte) -> Result<()> {
         sync_bundle_for(aparte, &self.account)
     }
+}
+
+fn encrypt_dek<'a>(
+    store: &mut OmemoStorage,
+    dek_and_mac: &[u8],
+    devices: impl Iterator<Item = &'a OmemoContactDevice>,
+) -> Vec<legacy_omemo::Key> {
+    devices
+        .filter_map(|device| {
+            let remote_address =
+                ProtocolAddress::new(device.contact.clone(), (device.id as u32).into());
+            match message_encrypt(dek_and_mac, &remote_address, store) {
+                Ok(message) => Some(legacy_omemo::Key {
+                    rid: device.id.try_into().unwrap(),
+                    prekey: message.is_prekey(),
+                    data: message.serialized().to_vec(),
+                }),
+                Err(e) => {
+                    log::error!("Cannot encrypt for {remote_address}: {e}");
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 fn sync_bundle_for(aparte: &Aparte, account: &Account) -> Result<()> {
@@ -339,21 +350,17 @@ fn sync_bundle_for(aparte: &Aparte, account: &Account) -> Result<()> {
         IdentityKeyPair::try_from(identity.as_ref()).context("Corrupted own identity")?;
 
     let signed_pre_key_id = 0;
-    let signed_pre_key = aparte.storage.get_omemo_signed_pre_key(
-        account,
-        libsignal_protocol::SignedPreKeyId::from(signed_pre_key_id),
-    )?;
-    let signed_pre_key_public = signed_pre_key.public_key()?;
-    let signed_pre_key_signature = signed_pre_key.signature()?;
+    let signed_pre_key = aparte
+        .storage
+        .get_omemo_signed_pre_key(account, SignedPreKeyId::from(signed_pre_key_id))?;
+    let signed_pre_key_public = signed_pre_key.key_pair.public_key;
+    let signed_pre_key_signature = signed_pre_key.signature;
     let pre_keys = aparte
         .storage
         .get_all_omemo_pre_key(account)?
         .into_iter()
-        .map(|pre_key| match (pre_key.id(), pre_key.public_key()) {
-            (Ok(id), Ok(public_key)) => Ok((u32::from(id), public_key)),
-            (Err(e), _) | (_, Err(e)) => Err(e),
-        })
-        .collect::<std::result::Result<Vec<(_, _)>, _>>()?;
+        .map(|pre_key| (u32::from(pre_key.id), pre_key.key_pair.public_key))
+        .collect::<Vec<(u32, PublicKey)>>();
 
     Aparte::spawn({
         let mut aparte = aparte.proxy();
@@ -381,20 +388,20 @@ fn sync_bundle_for(aparte: &Aparte, account: &Account) -> Result<()> {
 
 struct MucOmemoEngine {
     room: BareJid,
-    signal_storage: SignalStorage,
+    omemo_storage: OmemoStorage,
     nick_to_jid: NickToJid,
 }
 
 impl MucOmemoEngine {
     fn new(
         _account: &Account,
-        signal_storage: SignalStorage,
+        omemo_storage: OmemoStorage,
         room: &BareJid,
         nick_to_jid: NickToJid,
     ) -> Self {
         Self {
             room: room.clone(),
-            signal_storage,
+            omemo_storage,
             nick_to_jid,
         }
     }
@@ -460,43 +467,15 @@ impl CryptoEngineTrait for MucOmemoEngine {
             all_member_devices.extend(devices);
         }
 
-        let keys = all_member_devices
-            .iter()
-            .chain(
+        let keys = encrypt_dek(
+            &mut self.omemo_storage,
+            &dek_and_mac,
+            all_member_devices.iter().chain(
                 own_devices
                     .iter()
                     .filter(|device| device.id != own_device.id),
-            )
-            .filter_map(|device| {
-                let remote_address =
-                    ProtocolAddress::new(device.contact.clone(), (device.id as u32).into());
-                message_encrypt(
-                    &dek_and_mac,
-                    &remote_address,
-                    &mut self.signal_storage.clone(),
-                    &mut self.signal_storage.clone(),
-                    None,
-                )
-                .now_or_never()
-                .and_then(|encrypted| match encrypted {
-                    Ok(CiphertextMessage::SignalMessage(msg)) => Some(legacy_omemo::Key {
-                        rid: device.id.try_into().unwrap(),
-                        prekey: false,
-                        data: msg.serialized().to_vec(),
-                    }),
-                    Ok(CiphertextMessage::PreKeySignalMessage(msg)) => Some(legacy_omemo::Key {
-                        rid: device.id.try_into().unwrap(),
-                        prekey: true,
-                        data: msg.serialized().to_vec(),
-                    }),
-                    Ok(_) => unreachable!(),
-                    Err(e) => {
-                        log::error!("Cannot encrypt for {remote_address}: {e}");
-                        None
-                    }
-                })
-            })
-            .collect();
+            ),
+        );
 
         let mut xmpp_message =
             xmpp_parsers::message::Message::new(Some(Jid::from(self.room.clone())));
@@ -595,41 +574,22 @@ impl CryptoEngineTrait for MucOmemoEngine {
             .find(|k| i64::from(k.rid) == own_device.id)
             .ok_or(anyhow!("Missing OMEMO key for current device"))?;
 
-        let ciphertext_message = if key.prekey {
-            libsignal_protocol::CiphertextMessage::PreKeySignalMessage(
-                libsignal_protocol::PreKeySignalMessage::try_from(key.data.as_slice())
-                    .context("Invalid prekey signal message")?,
-            )
-        } else {
-            libsignal_protocol::CiphertextMessage::SignalMessage(
-                libsignal_protocol::SignalMessage::try_from(key.data.as_slice())
-                    .context("Invalid signal message")?,
-            )
-        };
+        let ciphertext_message =
+            CiphertextMessage::parse(key.prekey, &key.data).context("Invalid OMEMO message")?;
 
         let remote_address = ProtocolAddress::new(
             sender_jid.to_string(),
-            libsignal_protocol::DeviceId::from(encrypted.header.sid),
+            crate::omemo::DeviceId::from(encrypted.header.sid),
         );
 
-        let dek_and_mac = message_decrypt(
+        let (dek_and_mac, used_pre_key) = message_decrypt(
             &ciphertext_message,
             &remote_address,
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
+            &mut self.omemo_storage,
             &mut thread_rng(),
-            None,
-        )
-        .now_or_never()
-        .ok_or(anyhow!("Cannot decrypt DEK"))??;
+        )?;
 
-        if self
-            .signal_storage
-            .deleted_pre_keys
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
+        if used_pre_key.is_some() {
             sync_bundle_for(aparte, account)?;
         }
 
@@ -704,47 +664,18 @@ impl CryptoEngineTrait for OmemoEngine {
         dek_and_mac[KEY_SIZE..KEY_SIZE + MAC_SIZE].copy_from_slice(&encrypted[body.len()..]);
 
         // Encrypt DEK with each recipient key
-        let keys = aparte
+        let contact_devices = aparte
             .storage
-            .get_omemo_contact_devices(account, &message.to)?
-            .iter()
-            .chain(
+            .get_omemo_contact_devices(account, &message.to)?;
+        let keys = encrypt_dek(
+            &mut self.omemo_storage,
+            &dek_and_mac,
+            contact_devices.iter().chain(
                 own_devices
                     .iter()
                     .filter(|device| device.id != own_device.id),
-            )
-            .filter_map(|device| {
-                let remote_address =
-                    ProtocolAddress::new(device.contact.clone(), (device.id as u32).into());
-                message_encrypt(
-                    &dek_and_mac,
-                    &remote_address,
-                    &mut self.signal_storage.clone(),
-                    &mut self.signal_storage.clone(),
-                    None,
-                )
-                .now_or_never()
-                .and_then(|encrypted| match encrypted {
-                    Ok(CiphertextMessage::SignalMessage(msg)) => Some(legacy_omemo::Key {
-                        rid: device.id.try_into().unwrap(),
-                        prekey: false,
-                        data: msg.serialized().to_vec(),
-                    }),
-                    Ok(CiphertextMessage::PreKeySignalMessage(msg)) => Some(legacy_omemo::Key {
-                        rid: device.id.try_into().unwrap(),
-                        prekey: true,
-                        data: msg.serialized().to_vec(),
-                    }),
-                    Ok(_) => {
-                        unreachable!();
-                    }
-                    Err(e) => {
-                        log::error!("Cannot encrypt for {remote_address}: {e}");
-                        None
-                    }
-                })
-            })
-            .collect();
+            ),
+        );
 
         let mut xmpp_message =
             xmpp_parsers::message::Message::new(Some(Jid::from(message.to.clone())));
@@ -820,20 +751,10 @@ impl CryptoEngineTrait for OmemoEngine {
 
         log::debug!("Found encrypted DEK for current device ({})", own_device.id);
 
-        let ciphertext_message = if key.prekey {
-            log::debug!("Prekey message");
-            libsignal_protocol::CiphertextMessage::PreKeySignalMessage(
-                libsignal_protocol::PreKeySignalMessage::try_from(key.data.as_slice())
-                    .context("Invalid prekey signal message")?,
-            )
-        } else {
-            libsignal_protocol::CiphertextMessage::SignalMessage(
-                libsignal_protocol::SignalMessage::try_from(key.data.as_slice())
-                    .context("Invalid signal message")?,
-            )
-        };
+        let ciphertext_message =
+            CiphertextMessage::parse(key.prekey, &key.data).context("Invalid OMEMO message")?;
 
-        // Use the actual sender's bare JID for the Signal session address.
+        // Use the actual sender's bare JID for the OMEMO session address.
         // For <sent> carbons from our own other device, message.from is our own
         // full JID; using its bare form means the session is keyed by own_jid/sid
         // rather than self.contact/sid, preventing cross-session collision.
@@ -844,27 +765,17 @@ impl CryptoEngineTrait for OmemoEngine {
             .unwrap_or_else(|| self.contact.to_string());
         let remote_address = ProtocolAddress::new(
             sender_bare,
-            libsignal_protocol::DeviceId::from(encrypted.header.sid),
+            crate::omemo::DeviceId::from(encrypted.header.sid),
         );
 
-        let dek_and_mac = message_decrypt(
+        let (dek_and_mac, used_pre_key) = message_decrypt(
             &ciphertext_message,
             &remote_address,
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
+            &mut self.omemo_storage,
             &mut thread_rng(),
-            None,
-        )
-        .now_or_never()
-        .ok_or(anyhow!("Cannot decrypt DEK"))??;
+        )?;
 
-        if self
-            .signal_storage
-            .deleted_pre_keys
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
+        if used_pre_key.is_some() {
             self.sync_bundle(aparte)?;
         }
 
@@ -903,7 +814,7 @@ type NickToJid = Arc<std::sync::RwLock<HashMap<String, BareJid>>>;
 
 #[derive(Default)]
 pub struct OmemoMod {
-    signal_stores: HashMap<Account, SignalStorage>,
+    omemo_stores: HashMap<Account, OmemoStorage>,
     muc_occupant_maps: HashMap<(Account, BareJid), NickToJid>,
 }
 
@@ -971,8 +882,8 @@ fn fingerprint(pub_key: &PublicKey) -> String {
 impl OmemoMod {
     fn configure(&mut self, aparte: &mut Aparte, account: &Account) -> Result<()> {
         log::info!("Configure omemo for {account}");
-        let signal_store = SignalStorage::new(account.clone(), aparte.storage.clone());
-        self.signal_stores.insert(account.clone(), signal_store);
+        let omemo_store = OmemoStorage::new(account.clone(), aparte.storage.clone());
+        self.omemo_stores.insert(account.clone(), omemo_store);
 
         let device = match aparte
             .storage
@@ -1003,26 +914,20 @@ impl OmemoMod {
         let signed_pre_key_id = 0;
         let signed_pre_key = aparte
             .storage
-            .get_omemo_signed_pre_key(
-                &account,
-                libsignal_protocol::SignedPreKeyId::from(signed_pre_key_id),
-            )
+            .get_omemo_signed_pre_key(&account, SignedPreKeyId::from(signed_pre_key_id))
             .context("Can't get stored signed pre key")?;
-        let signed_pre_key_public = signed_pre_key.public_key()?;
-        let signed_pre_key_signature = signed_pre_key.signature()?;
+        let signed_pre_key_public = signed_pre_key.key_pair.public_key;
+        let signed_pre_key_signature = signed_pre_key.signature;
         let pre_keys = aparte
             .storage
             .get_all_omemo_pre_key(&account)?
             .into_iter()
-            .map(|pre_key| match (pre_key.id(), pre_key.public_key()) {
-                (Ok(id), Ok(public_key)) => Ok((u32::from(id), public_key)),
-                (Err(e), _) | (_, Err(e)) => Err(e),
-            })
-            .collect::<std::result::Result<Vec<(_, _)>, _>>()?;
+            .map(|pre_key| (u32::from(pre_key.id), pre_key.key_pair.public_key))
+            .collect::<Vec<(u32, PublicKey)>>();
 
-        let signal_store = self.signal_stores.get(&account).unwrap();
+        let omemo_store = self.omemo_stores.get(&account).unwrap();
         Aparte::spawn({
-            let mut signal_store = SignalStorage::clone(signal_store);
+            let mut omemo_store = OmemoStorage::clone(omemo_store);
             async move {
                 if let Err(err) = Self::ensure_node_access_is_open(
                     &mut aparte,
@@ -1060,7 +965,7 @@ impl OmemoMod {
                     signed_pre_key_public,
                     signed_pre_key_signature,
                     pre_keys,
-                    &mut signal_store,
+                    &mut omemo_store,
                 )
                 .await
                 {
@@ -1068,7 +973,7 @@ impl OmemoMod {
                 }
 
                 if let Err(err) =
-                    Self::start_session(&mut aparte, &signal_store, &account, &account.to_bare())
+                    Self::start_session(&mut aparte, &omemo_store, &account, &account.to_bare())
                         .await
                 {
                     crate::error!(aparte, err, "Can't start OMEMO session own devices",);
@@ -1086,10 +991,10 @@ impl OmemoMod {
     ) -> Result<OmemoOwnDevice> {
         crate::info!(aparte, "Initializing OMEMO device");
 
-        let signal_storage = self
-            .signal_stores
+        let omemo_storage = self
+            .omemo_stores
             .get_mut(account)
-            .context("Missing signal store")?;
+            .context("Missing OMEMO store")?;
 
         // XEP 0384 4.1 The Device ID is a randomly generated integer between 1 and 2^31 - 1.
         let device_id: DeviceId = random::<u32>() % (2u32.pow(31) - 1) + 1;
@@ -1104,39 +1009,19 @@ impl OmemoMod {
             .map(|i| (i, KeyPair::generate(&mut thread_rng())))
             .collect::<Vec<(u32, KeyPair)>>();
 
-        let signed_pre_key_id = 0;
-        let signed_pre_key = KeyPair::generate(&mut thread_rng());
-        let signed_pre_key_signature = identity_key_pair
-            .private_key()
-            .calculate_signature(&signed_pre_key.public_key.serialize(), &mut thread_rng())?;
-
         for (i, pre_key) in &pre_keys {
-            signal_storage
-                .save_pre_key(
-                    libsignal_protocol::PreKeyId::from(*i),
-                    &libsignal_protocol::PreKeyRecord::new(
-                        libsignal_protocol::PreKeyId::from(*i),
-                        pre_key,
-                    ),
-                    None,
-                )
-                .now_or_never()
-                .ok_or(anyhow!("Cannot save pre_keys"))??;
+            omemo_storage.save_pre_key(&PreKeyRecord {
+                id: PreKeyId::from(*i),
+                key_pair: pre_key.clone(),
+            })?;
         }
 
-        signal_storage
-            .save_signed_pre_key(
-                libsignal_protocol::SignedPreKeyId::from(signed_pre_key_id),
-                &libsignal_protocol::SignedPreKeyRecord::new(
-                    libsignal_protocol::SignedPreKeyId::from(signed_pre_key_id),
-                    chrono::Local::now().timestamp().try_into().unwrap(),
-                    &signed_pre_key,
-                    &signed_pre_key_signature,
-                ),
-                None,
-            )
-            .now_or_never()
-            .ok_or(anyhow!("Cannot save pre_keys"))??;
+        omemo_storage.save_signed_pre_key(&SignedPreKeyRecord::generate(
+            SignedPreKeyId::from(0),
+            chrono::Local::now().timestamp().try_into().unwrap(),
+            &identity_key_pair,
+            &mut thread_rng(),
+        ))?;
 
         crate::info!(
             aparte,
@@ -1154,14 +1039,14 @@ impl OmemoMod {
         account: &Account,
         jid: &Option<BareJid>,
     ) -> Result<()> {
-        let signal_store = self
-            .signal_stores
+        let omemo_store = self
+            .omemo_stores
             .get(account)
             .ok_or(anyhow!("OMEMO not configured for {account}"))?;
 
         let identities = match jid {
             None => vec![*IdentityKeyPair::try_from(
-                signal_store
+                omemo_store
                     .storage
                     .get_omemo_own_device(account)?
                     .context("No current OMEMO device")?
@@ -1170,7 +1055,7 @@ impl OmemoMod {
                     .as_slice(),
             )?
             .public_key()],
-            Some(jid) => signal_store
+            Some(jid) => omemo_store
                 .storage
                 .get_omemo_contact_identities(account, jid)?
                 .into_iter()
@@ -1199,11 +1084,11 @@ impl OmemoMod {
 
     async fn revoke_device(
         aparte: &mut AparteAsync,
-        signal_store: &SignalStorage,
+        omemo_store: &OmemoStorage,
         account: &Account,
         device_id: DeviceId,
     ) -> Result<()> {
-        let own_device_id: DeviceId = signal_store
+        let own_device_id: DeviceId = omemo_store
             .storage
             .get_omemo_own_device(account)?
             .context("OMEMO not configured")?
@@ -1235,7 +1120,7 @@ impl OmemoMod {
 
     async fn debug_info(
         aparte: &mut AparteAsync,
-        signal_store: &SignalStorage,
+        omemo_store: &OmemoStorage,
         account: &Account,
         context: Option<&BareJid>,
         muc_map: Option<NickToJid>,
@@ -1243,7 +1128,7 @@ impl OmemoMod {
         let mut lines: Vec<String> = Vec::new();
 
         // Own device
-        let own_device = signal_store
+        let own_device = omemo_store
             .storage
             .get_omemo_own_device(account)?
             .context("OMEMO not configured")?;
@@ -1299,7 +1184,7 @@ impl OmemoMod {
             }
 
             for member_jid in &member_jids {
-                let devices = signal_store
+                let devices = omemo_store
                     .storage
                     .get_omemo_contact_devices(account, member_jid)?;
                 if devices.is_empty() {
@@ -1308,7 +1193,7 @@ impl OmemoMod {
                     for device in &devices {
                         let dev_id: u32 = device.id.try_into().unwrap_or(0);
                         let addr = ProtocolAddress::new(member_jid.to_string(), dev_id.into());
-                        let has_session = signal_store
+                        let has_session = omemo_store
                             .storage
                             .load_omemo_session(account, &addr)?
                             .is_some();
@@ -1327,16 +1212,16 @@ impl OmemoMod {
     }
 
     fn restore_sessions(&mut self, aparte: &mut Aparte, account: &Account) -> Result<()> {
-        let signal_store = self
-            .signal_stores
+        let omemo_store = self
+            .omemo_stores
             .get(account)
-            .context("Missing signal store")?;
+            .context("Missing OMEMO store")?;
 
         for contact in &aparte.storage.get_all_omemo_contacts(account)? {
             aparte.add_crypto_engine(
                 account,
                 contact,
-                Box::new(OmemoEngine::new(account, signal_store.clone(), contact)),
+                Box::new(OmemoEngine::new(account, omemo_store.clone(), contact)),
             );
             aparte.schedule(Event::Omemo(OmemoEvent::Enabled {
                 account: account.clone(),
@@ -1348,10 +1233,10 @@ impl OmemoMod {
     }
 
     fn restore_muc_sessions(&mut self, aparte: &mut Aparte, account: &Account) -> Result<()> {
-        let signal_store = self
-            .signal_stores
+        let omemo_store = self
+            .omemo_stores
             .get(account)
-            .context("Missing signal store")?;
+            .context("Missing OMEMO store")?;
 
         for room in &aparte.storage.get_omemo_muc_rooms(account)? {
             let nick_to_jid: NickToJid = Arc::new(std::sync::RwLock::new(HashMap::new()));
@@ -1362,7 +1247,7 @@ impl OmemoMod {
                 room,
                 Box::new(MucOmemoEngine::new(
                     account,
-                    signal_store.clone(),
+                    omemo_store.clone(),
                     room,
                     nick_to_jid,
                 )),
@@ -1378,7 +1263,7 @@ impl OmemoMod {
 
     async fn start_muc_session(
         aparte: &mut AparteAsync,
-        signal_store: &SignalStorage,
+        omemo_store: &OmemoStorage,
         account: &Account,
         room: &BareJid,
         initial_occupants: Vec<(String, BareJid)>,
@@ -1386,11 +1271,11 @@ impl OmemoMod {
     ) -> Result<()> {
         log::info!("Start MUC OMEMO session on {account} for room {room}");
 
-        let muc_engine = MucOmemoEngine::new(account, signal_store.clone(), room, nick_to_jid);
+        let muc_engine = MucOmemoEngine::new(account, omemo_store.clone(), room, nick_to_jid);
 
         for (nick, real_jid) in &initial_occupants {
             log::info!("Starting OMEMO session for MUC member {nick} ({real_jid})");
-            if let Err(err) = Self::start_session(aparte, signal_store, account, real_jid).await {
+            if let Err(err) = Self::start_session(aparte, omemo_store, account, real_jid).await {
                 crate::error!(
                     aparte,
                     err,
@@ -1411,16 +1296,16 @@ impl OmemoMod {
 
     async fn start_session(
         aparte: &mut AparteAsync,
-        signal_store: &SignalStorage,
+        omemo_store: &OmemoStorage,
         account: &Account,
         jid: &BareJid,
     ) -> Result<Vec<DeviceId>> {
         log::info!("Start OMEMO session on {account} with {jid}");
-        let mut omemo_engine = OmemoEngine::new(account, signal_store.clone(), jid);
+        let mut omemo_engine = OmemoEngine::new(account, omemo_store.clone(), jid);
 
-        let own_device = signal_store
+        let own_device = omemo_store
             .storage
-            .get_omemo_local_registration_id(&signal_store.account)?;
+            .get_omemo_local_registration_id(&omemo_store.account)?;
 
         Self::subscribe_to_device_list(aparte, account, jid)
             .await
@@ -1770,7 +1655,7 @@ impl OmemoMod {
         signed_pre_key_pub: PublicKey,
         signed_pre_key_signature: Vec<u8>,
         pre_keys: Vec<(u32, PublicKey)>,
-        signal_store: &mut SignalStorage,
+        omemo_store: &mut OmemoStorage,
     ) -> Result<()> {
         log::info!("Ensure device {device_id}'s bundle is published");
         match Self::get_bundle(aparte, account, &account.to_bare(), device_id).await? {
@@ -1803,21 +1688,17 @@ impl OmemoMod {
                 let needed = 100u32.saturating_sub(keys.len() as u32);
 
                 // Generate fresh prekeys and persist them so we can decrypt later.
-                // Signal trait futures are !Send, so use now_or_never() (they always
-                // complete synchronously — the impl is a plain DB write).
                 let mut new_keys: Vec<(u32, PublicKey)> = Vec::with_capacity(needed as usize);
                 for (next_id, _) in (first_id..).zip(0..needed) {
                     let key_pair = KeyPair::generate(&mut thread_rng());
-                    let record = libsignal_protocol::PreKeyRecord::new(
-                        libsignal_protocol::PreKeyId::from(next_id),
-                        &key_pair,
-                    );
-                    signal_store
-                        .save_pre_key(libsignal_protocol::PreKeyId::from(next_id), &record, None)
-                        .now_or_never()
-                        .ok_or_else(|| anyhow!("Cannot save new prekey {next_id}"))?
+                    let public_key = key_pair.public_key;
+                    omemo_store
+                        .save_pre_key(&PreKeyRecord {
+                            id: PreKeyId::from(next_id),
+                            key_pair,
+                        })
                         .map_err(|e| anyhow!("Cannot save new prekey {next_id}: {e}"))?;
-                    new_keys.push((next_id, key_pair.public_key));
+                    new_keys.push((next_id, public_key));
                 }
 
                 // Keep the server's unconsumed keys; append the fresh ones
@@ -2138,14 +2019,14 @@ impl ModTrait for OmemoMod {
                             .get_omemo_contact_devices(account, real_jid)
                             .map_or(true, |d| d.is_empty())
                     {
-                        if let Some(signal_store) = self.signal_stores.get(account).cloned() {
+                        if let Some(omemo_store) = self.omemo_stores.get(account).cloned() {
                             let mut async_aparte = aparte.proxy();
                             let account = account.clone();
                             let real_jid = real_jid.clone();
                             Aparte::spawn(async move {
                                 if let Err(err) = Self::start_session(
                                     &mut async_aparte,
-                                    &signal_store,
+                                    &omemo_store,
                                     &account,
                                     &real_jid,
                                 )
@@ -2169,9 +2050,9 @@ impl ModTrait for OmemoMod {
                         matches!(conv_mod.get(account, jid), Some(Conversation::Channel(_)))
                     };
 
-                    match self.signal_stores.get(account) {
+                    match self.omemo_stores.get(account) {
                         None => crate::info!(aparte, "OMEMO not configured for {account}"),
-                        Some(signal_store) => {
+                        Some(omemo_store) => {
                             if is_muc {
                                 let occupants: Vec<(String, BareJid)> = {
                                     let conv_mod = aparte.get_mod::<ConversationMod>();
@@ -2207,11 +2088,11 @@ impl ModTrait for OmemoMod {
                                 let account = account.clone();
                                 let room = jid.clone();
                                 Aparte::spawn({
-                                    let signal_store = SignalStorage::clone(signal_store);
+                                    let omemo_store = OmemoStorage::clone(omemo_store);
                                     async move {
                                         if let Err(err) = Self::start_muc_session(
                                             &mut async_aparte,
-                                            &signal_store,
+                                            &omemo_store,
                                             &account,
                                             &room,
                                             occupants,
@@ -2232,11 +2113,11 @@ impl ModTrait for OmemoMod {
                                 let account = account.clone();
                                 let jid = jid.clone();
                                 Aparte::spawn({
-                                    let signal_store = SignalStorage::clone(signal_store);
+                                    let omemo_store = OmemoStorage::clone(omemo_store);
                                     async move {
                                         match Self::start_session(
                                             &mut async_aparte,
-                                            &signal_store,
+                                            &omemo_store,
                                             &account,
                                             &jid,
                                         )
@@ -2271,17 +2152,17 @@ impl ModTrait for OmemoMod {
                 }
                 OmemoEvent::Revoke { account, device_id } => {
                     let device_id = *device_id;
-                    match self.signal_stores.get(account) {
+                    match self.omemo_stores.get(account) {
                         None => crate::info!(aparte, "OMEMO not configured for {account}"),
-                        Some(signal_store) => {
+                        Some(omemo_store) => {
                             let mut async_aparte = aparte.proxy();
                             let account = account.clone();
                             Aparte::spawn({
-                                let signal_store = SignalStorage::clone(signal_store);
+                                let omemo_store = OmemoStorage::clone(omemo_store);
                                 async move {
                                     if let Err(err) = Self::revoke_device(
                                         &mut async_aparte,
-                                        &signal_store,
+                                        &omemo_store,
                                         &account,
                                         device_id,
                                     )
@@ -2297,9 +2178,9 @@ impl ModTrait for OmemoMod {
                         }
                     }
                 }
-                OmemoEvent::Status { account, context } => match self.signal_stores.get(account) {
+                OmemoEvent::Status { account, context } => match self.omemo_stores.get(account) {
                     None => crate::info!(aparte, "OMEMO not configured for {account}"),
-                    Some(signal_store) => {
+                    Some(omemo_store) => {
                         let mut async_aparte = aparte.proxy();
                         let account = account.clone();
                         let context = context.clone();
@@ -2309,11 +2190,11 @@ impl ModTrait for OmemoMod {
                                 .cloned()
                         });
                         Aparte::spawn({
-                            let signal_store = SignalStorage::clone(signal_store);
+                            let omemo_store = OmemoStorage::clone(omemo_store);
                             async move {
                                 if let Err(err) = Self::debug_info(
                                     &mut async_aparte,
-                                    &signal_store,
+                                    &omemo_store,
                                     &account,
                                     context.as_ref(),
                                     muc_map,

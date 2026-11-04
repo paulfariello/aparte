@@ -46,3 +46,11 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<anyhow::Error> for Error {
+    /// Keeps decode errors raised under the storage layer distinguishable from I/O failures.
+    fn from(err: anyhow::Error) -> Self {
+        err.downcast::<Self>()
+            .unwrap_or_else(|err| Self::Store(format!("{err:#}")))
+    }
+}

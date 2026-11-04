@@ -32,7 +32,7 @@ fn session_written_by_libsignal_decrypts_and_reserializes_identically() {
     let bob = native::ProtocolAddress::new("bob@example.org".to_string(), 222.into());
     store.store_session(&bob, &record).unwrap();
 
-    let message = native::RatchetMessage::try_from(fixture("peer_message").as_slice()).unwrap();
+    let message = RatchetMessage::try_from(fixture("peer_message").as_slice()).unwrap();
     let (plaintext, used_pre_key) = native::message_decrypt(
         &native::CiphertextMessage::RatchetMessage(message),
         &bob,

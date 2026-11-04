@@ -181,7 +181,6 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "argon2",
- "async-trait",
  "backtrace",
  "base64 0.21.7",
  "block-modes",

@@ -8,11 +8,11 @@ licensed AGPL-3.0-only while aparte is MPL-2.0, which is a second reason to
 stop depending on it (and a reason the replacement must be written from the
 public specifications, never by copying libsignal source).
 
-## Current surface
+## Before: the libsignal surface being replaced
 
 Aparte speaks legacy OMEMO (`eu.siacs.conversations.axolotl`, XEP-0384 0.3):
 AES-128-GCM payload, 16 byte key + 16 byte GCM tag wrapped per device with a
-Signal (axolotl v3) session message. All of the following is used from
+Signal (axolotl v3) session message. All of the following was used from
 `libsignal_protocol`:
 
 | Flow | Types and functions | Where |
@@ -123,8 +123,13 @@ later chore.
 ## Security risks of hand-rolled crypto
 
 - Constant-time: MAC comparison via `subtle`; scalar and DH from dalek only.
-- Zeroization: key material wrapped in `Zeroize`/`ZeroizeOnDrop` types, no
-  `Clone` on private keys unless explicit.
+- Zeroization is partial. Derived root, chain and message keys and DH outputs
+  are held in `Zeroizing` buffers and wiped on drop, but the private and nonce
+  scalars of an XEdDSA signature are not. Persisted
+  session keys (root, chain and skipped message keys, ratchet private keys)
+  live as plain `Vec<u8>` inside the prost `SessionStructure` and are copied
+  when records are decoded, serialized and archived; serialization outputs and
+  some curve25519-dalek temporaries are not wiped either.
 - Skipped message keys: bounded (2000/chain, 25000 jump) to avoid DoS; a key
   is removed on use (replay rejected); failed MAC must not advance or mutate
   persisted state. Before the MAC verifies, a forward jump costs one HMAC per
@@ -156,4 +161,94 @@ audit) is what makes it open-ended.
 
 ## Outcome
 
-See the section appended after the attempt.
+Implemented in `src/omemo/` (about 1.8k lines of production code in 11 modules plus the `interop` test module, 1.3k of tests) and wired into
+`storage` and `mods/omemo`. `libsignal-protocol` is now a dev-dependency only:
+it is the oracle for `src/omemo/interop/` and the simulated remote contact in
+`tests/common/omemo.rs`.
+
+Verification:
+
+- 32 interop tests (8 scenarios: handshake, prekey bursts, out-of-order prekey
+  messages, 60 round shuffled conversations with delayed messages, late
+  message across a ratchet step, replay, tamper, forged and bit-flipped bundle
+  signature), each run for the four initiator/responder pairings of
+  in-tree and libsignal.
+- 10 wire-layout tests on the in-tree code (key and identity pair encodings,
+  message version byte, MAC length, ratchet stepping, stored registration ids,
+  consumed one time pre key).
+- 12 migration scenarios: a conversation started with one implementation is
+  snapshotted (identity, prekeys, session records) and continued by the other,
+  for both roles and before the first message.
+- 12 hostile-input tests in `src/omemo/interop/hostile.rs`: forged ratchet key
+  and forged counter leave state untouched; a rejected 25000 forward jump
+  derives one set of message keys and an accepted 4000 jump derives only the
+  2000 retained ones (counted by a test-only work counter, not timing); a
+  PreKeyMessage with a bad MAC leaves no identity, session or pre key trace;
+  replay against an archived session; undecodable current and archived
+  session records; untrusted identity in a PreKeyMessage, a bundle and on
+  encrypt.
+- Session, prekey, signed prekey and identity records written by libsignal
+  v0.20 re-serialize byte for byte, and a frozen libsignal session decrypts.
+  No database migration is needed.
+- XEdDSA signatures verify in both directions over 50 random keys and
+  messages; X25519 agreement and public key derivation match.
+- A deliberate mutation of one HKDF info string is caught by the interop
+  suite (24 failures), so the oracle tests are sensitive.
+- Existing e2e suite `tests/omemo.rs` (22 tests, libsignal-simulated contact
+  talking to the in-tree engine through the real XMPP flow) passes.
+
+Differences from libsignal worth knowing:
+
+- The store is one synchronous `CryptoStore` trait taking one `&mut` store
+  instead of four async traits plus a `Direction` that nothing read, which
+  removed the `now_or_never` and per-call clone workarounds in `mods/omemo`.
+  Its provided `save_identity_if_trusted` and
+  `get_identity_key_pair_and_registration_id` are overridden by the SQLite
+  store so that each reads its row once per message or session start.
+- Records and bundles are plain structs with public fields, and the bundle
+  carries no registration id: Aparte always passed 0, which libsignal stored
+  as the remote registration id of a session started from a bundle, and
+  `interop/wire.rs` pins that.
+- DH outputs that are all zero are rejected (libsignal accepts them).
+- Sender keys, sealed sender and the unused `omemo_sender_key` storage code
+  are dropped; the table stays so existing databases are untouched.
+- A pre key id of 0 cannot be told apart from "no pre key" in a persisted
+  pending session (same as libsignal).
+- A forward jump is authenticated before its skipped message keys are
+  derived, and only the 2000 that are kept get derived; libsignal derives and
+  stores every skipped key first. Stored order (newest first) and eviction
+  (oldest dropped) are unchanged. Like libsignal, every archived session (up
+  to 40) is still tried for each message, so a forged message can cost up to
+  41 x 25000 HMACs and two X25519 agreements per session: skipping archived
+  sessions on large jumps would reject valid late messages.
+- For a PreKeyMessage, the identity saved is the remote identity of the
+  session that decrypted it (the one the MAC covers), and only once it
+  decrypted; libsignal saves the identity field of the message before
+  decrypting. For a new session both are the same key.
+- An undecodable session record is replaced by a session from an incoming
+  PreKeyMessage or a new bundle instead of failing them forever, and
+  undecodable archived sessions are skipped; both are logged at warn.
+
+Not done, and why this is not a "ship it blindly" result:
+
+- No independent review or audit of the crypto code, no fuzzing, no
+  constant-time verification beyond using `subtle` for MAC and key comparisons.
+  Variable-time Edwards verification is on public data only.
+- `previous_counter` is written but not used to pre-skip keys; late messages
+  from an old chain rely on the five retained receiver chains, like libsignal.
+- Crate versions are the old generation already pinned by libsignal
+  (`rand 0.7`, `dalek 3`, `sha2 0.9`, `aes 0.7`). Upgrading is a follow-up.
+- Interop was tested against libsignal only, not against Conversations, Dino or
+  Monal on a live server. libsignal is wire compatible with them, so this is
+  expected to hold, but a manual check against at least one of them is still
+  required before release.
+- `cargo publish` is still blocked by `sixel-image` (git dependency) and by the
+  `terminus` path dependency lacking a version; those are unrelated to this
+  work.
+
+Recommendation: go, conditional on a manual cross-client check and a focused
+review of `curve.rs`, `cipher.rs` and `ratchet.rs`. It removes the AGPL
+dependency and the git-only dependency at modest size, and the oracle suite
+keeps the risk bounded. If an external audit is not acceptable for a
+hand-rolled implementation, fall back to a vendored published fork (same AGPL
+caveat) rather than shipping via git only.

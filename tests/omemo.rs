@@ -127,7 +127,7 @@ fn omemo_incoming_decrypted() {
 
     fixture.send_command(&format!("/msg {contact_jid}"));
     fixture.send_command(&format!("/omemo enable {contact_jid}"));
-    // Wait for start_session to download contact's bundle + establish Signal session
+    // Wait for start_session to download contact's bundle + establish OMEMO session
     thread::sleep(Duration::from_secs(3));
 
     // Build an OMEMO-encrypted message from contact to aparte

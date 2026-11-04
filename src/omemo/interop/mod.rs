@@ -10,6 +10,7 @@ use rand::seq::SliceRandom;
 use rand::{thread_rng, Rng};
 
 use super::error::{Error, Result};
+use super::message::{PreKeyMessage, RatchetMessage};
 use super::store::CryptoStore;
 use crate::omemo as native;
 

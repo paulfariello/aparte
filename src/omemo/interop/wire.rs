@@ -57,7 +57,7 @@ fn signed_pre_key_signature_verifies_under_identity_only_for_its_message() {
 fn first_message_is_a_version_3_prekey_message() {
     let (mut alice, bob) = connected::<Native, Native>();
     let first = alice.encrypt(&bob.address(), b"hello");
-    let prekey = native::PreKeyMessage::try_from(first.bytes.as_slice()).unwrap();
+    let prekey = PreKeyMessage::try_from(first.bytes.as_slice()).unwrap();
     assert_eq!(first.bytes[0], WIRE_VERSION);
     assert_eq!(prekey.pre_key_id(), Some(1.into()));
     assert_eq!(prekey.signed_pre_key_id(), 1.into());
@@ -80,7 +80,7 @@ fn ratchet_message_is_version_byte_protobuf_and_8_byte_mac() {
     send(&mut alice, &mut bob, b"hello");
     let reply = bob.encrypt(&alice.address(), b"hi");
     assert!(!reply.prekey);
-    let message = native::RatchetMessage::try_from(reply.bytes.as_slice()).unwrap();
+    let message = RatchetMessage::try_from(reply.bytes.as_slice()).unwrap();
     assert_eq!(reply.bytes[0], WIRE_VERSION);
     assert_eq!(message.counter(), 0);
     assert_eq!(message.body().len(), 16);
@@ -101,7 +101,7 @@ fn ratchet_steps_on_every_change_of_direction() {
         };
         let msg = from.encrypt(&to.address(), text.as_bytes());
         if !msg.prekey {
-            let parsed = native::RatchetMessage::try_from(msg.bytes.as_slice()).unwrap();
+            let parsed = RatchetMessage::try_from(msg.bytes.as_slice()).unwrap();
             ratchet_keys.push(parsed.sender_ratchet_key().serialize());
         }
         assert_eq!(to.decrypt(&from.address(), &msg).unwrap(), text.as_bytes());

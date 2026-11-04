@@ -14,7 +14,7 @@ use libsignal_protocol::{
 use rand::{random, thread_rng};
 use xmpp_parsers::{jid::BareJid, legacy_omemo};
 
-/// Keys and Signal store for a simulated remote contact in tests.
+/// Keys and libsignal store for a simulated remote contact in tests.
 pub struct ContactKeys {
     pub device_id: u32,
     pub bundle: legacy_omemo::Bundle,

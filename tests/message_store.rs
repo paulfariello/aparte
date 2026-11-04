@@ -64,7 +64,7 @@ fn message_store_incoming_omemo_restored_on_replay() {
 
     fixture.send_command(&format!("/msg {CONTACT_JID}"));
     fixture.send_command(&format!("/omemo enable {CONTACT_JID}"));
-    // Allow start_session() to download the contact bundle and set up the Signal session.
+    // Allow start_session() to download the contact bundle and set up the OMEMO session.
     thread::sleep(Duration::from_secs(3));
 
     // ── Step 1: inject the original encrypted message (decryption succeeds) ─────
@@ -167,7 +167,7 @@ fn message_store_muc_omemo_echo_not_duplicated() {
     fixture.send_command(&format!("/omemo enable {ROOM}"));
 
     // Wait until the 🔒 appears in the status line — this confirms that
-    // start_session() completed and the Signal session is established.
+    // start_session() completed and the OMEMO session is established.
     // A fixed sleep is not reliable under parallel test load.
     let status_row = STATUS_ROW;
     let deadline = Instant::now() + Duration::from_secs(15);

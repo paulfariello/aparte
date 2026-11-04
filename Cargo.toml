@@ -24,7 +24,6 @@ aes = "0.7.5"
 aes-gcm = "0.10.3"
 argon2 = "0.5"
 anyhow = "^1.0"
-async-trait = "0.1.41" # same as libsignal
 backtrace = "^0.3"
 block-modes = "0.8.1"
 base64 = "0.21.7"
@@ -44,12 +43,11 @@ hmac = "0.11"
 hsluv = "^0.1"
 image = { version = "0.25.1", optional = true }
 itertools = "0.12.1"
-libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.20.0" }
 linked_hash_set = "^0.1"
 log = "^0.4"
 prost = "0.9"
 radix_trie = "0.3.0"
-rand = "0.7.3" # same as libsignal
+rand = "0.7.3"
 reqwest = { version = "0.12.3", optional = true }
 rpassword = "^3.0"
 secrecy = { version = "0.8.0", features = ["serde"] }
@@ -122,6 +120,7 @@ test-log = "*"
 portable-pty = "0.8"
 vt100 = "0.15"
 tempfile = "3"
+libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.20.0" }
 tokio = { version = "^1.10", features = ["full"] }
 
 [profile.release]
