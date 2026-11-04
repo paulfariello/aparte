@@ -175,7 +175,7 @@ Verification:
   in-tree and libsignal.
 - 10 wire-layout tests on the in-tree code (key and identity pair encodings,
   message version byte, MAC length, ratchet stepping, stored registration ids,
-  consumed one time pre key).
+  consumed one time pre key) and 3 skipped-key limit tests.
 - 12 migration scenarios: a conversation started with one implementation is
   snapshotted (identity, prekeys, session records) and continued by the other,
   for both roles and before the first message.
