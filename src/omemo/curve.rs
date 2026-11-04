@@ -24,6 +24,9 @@ impl PublicKey {
             Some((&KEY_TYPE_CURVE25519, key)) if key.len() == KEY_LEN => {
                 let mut raw = [0u8; KEY_LEN];
                 raw.copy_from_slice(key);
+                if has_small_order(&raw) {
+                    return Err(Error::InvalidKey("small order public key"));
+                }
                 Ok(Self(raw))
             }
             Some((&KEY_TYPE_CURVE25519, _)) => Err(Error::InvalidKey("bad key length")),
@@ -173,4 +176,10 @@ impl KeyPair {
 
 fn scalar_from_hash(hash: Sha512) -> Scalar {
     Scalar::from_bytes_mod_order_wide(&hash.finalize().into())
+}
+
+fn has_small_order(raw: &[u8; KEY_LEN]) -> bool {
+    MontgomeryPoint(*raw)
+        .to_edwards(0)
+        .map_or(true, |point| point.is_small_order())
 }

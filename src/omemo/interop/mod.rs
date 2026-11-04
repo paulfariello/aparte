@@ -926,6 +926,33 @@ mod keys {
     }
 
     #[test]
+    fn rejects_small_order_public_keys() {
+        let small_order = [
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+            "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+            "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+            "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        ];
+        for hex in small_order {
+            assert!(
+                native::PublicKey::deserialize(&golden::from_hex(&format!("05{hex}"))).is_err(),
+                "small order key {hex} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_generated_public_keys() {
+        for _ in 0..50 {
+            let pair = native::KeyPair::generate(&mut thread_rng());
+            assert!(native::PublicKey::deserialize(&pair.public_key.serialize()).is_ok());
+        }
+    }
+
+    #[test]
     fn rejects_malformed_keys() {
         assert!(native::PublicKey::deserialize(&[]).is_err());
         assert!(native::PublicKey::deserialize(&[0x05; 32]).is_err());
