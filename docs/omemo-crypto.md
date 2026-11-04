@@ -97,12 +97,12 @@ src/omemo/
   store.rs      CryptoStore (identity, session, pre key and signed pre key persistence)
 ```
 
-Crates (all already in `Cargo.lock` transitively, so no new supply chain):
-`curve25519-dalek 3` + `x25519-dalek 1` (Montgomery arithmetic needed for
-XEdDSA), `sha2 0.9`, `hmac 0.11`, `hkdf 0.11`, `aes 0.7` + `block-modes 0.8`
-(CBC), `prost 0.9`, `subtle`, `zeroize`, `rand 0.7`. Moving all of them to the
-current RustCrypto generation (and dropping the `rand 0.7` pin) is a separate,
-later chore.
+Crates, all current releases: `curve25519-dalek 5` (Montgomery arithmetic needed
+for XEdDSA and X25519), `sha2 0.11`, `hmac 0.13`,
+`hkdf 0.13`, `aes 0.9` + `cbc 0.2`, `prost 0.14`, `subtle 2.6`,
+`zeroize 1.9`, `rand 0.10`. libsignal (dev-only oracle) still pulls the old
+generations (`dalek 3`, `rand 0.7`, ...); they exist only in the dev graph, and
+tests reach its RNG through `rand07 = { package = "rand" }`.
 
 ## Test strategy
 
@@ -235,8 +235,8 @@ Not done, and why this is not a "ship it blindly" result:
   Variable-time Edwards verification is on public data only.
 - `previous_counter` is written but not used to pre-skip keys; late messages
   from an old chain rely on the five retained receiver chains, like libsignal.
-- Crate versions are the old generation already pinned by libsignal
-  (`rand 0.7`, `dalek 3`, `sha2 0.9`, `aes 0.7`). Upgrading is a follow-up.
+- Public keys of small order (including non-canonical encodings) are rejected
+  at parse time, and signatures require a canonical `s`; libsignal does neither.
 - Interop was tested against libsignal only, not against Conversations, Dino or
   Monal on a live server. libsignal is wire compatible with them, so this is
   expected to hold, but a manual check against at least one of them is still
