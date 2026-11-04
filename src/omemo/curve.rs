@@ -116,7 +116,7 @@ impl PrivateKey {
         let mut nonce = [0u8; 64];
         csprng.fill_bytes(&mut nonce);
 
-        let a = Scalar::from_bits(*self.0);
+        let mut a = Scalar::from_bits(*self.0);
         let big_a = (&a * &ED25519_BASEPOINT_TABLE).compress();
         let sign_bit = big_a.as_bytes()[31] & 0x80;
 
@@ -126,7 +126,7 @@ impl PrivateKey {
         hash1.update(*self.0);
         hash1.update(message);
         hash1.update(nonce);
-        let r = Scalar::from_hash(hash1);
+        let mut r = Scalar::from_hash(hash1);
         let big_r = (&r * &ED25519_BASEPOINT_TABLE).compress();
 
         let mut hash = Sha512::new();
@@ -141,6 +141,8 @@ impl PrivateKey {
         signature[32..].copy_from_slice(s.as_bytes());
         signature[SIGNATURE_LEN - 1] = (signature[SIGNATURE_LEN - 1] & 0x7f) | sign_bit;
         nonce.zeroize();
+        a.zeroize();
+        r.zeroize();
         signature
     }
 }

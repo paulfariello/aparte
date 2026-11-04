@@ -123,9 +123,8 @@ later chore.
 ## Security risks of hand-rolled crypto
 
 - Constant-time: MAC comparison via `subtle`; scalar and DH from dalek only.
-- Zeroization is partial. Derived root, chain and message keys and DH outputs
-  are held in `Zeroizing` buffers and wiped on drop, but the private and nonce
-  scalars of an XEdDSA signature are not. Persisted
+- Zeroization is partial. Derived root, chain and message keys, DH outputs and
+  XEdDSA scalars are held in `Zeroizing` buffers and wiped on drop. Persisted
   session keys (root, chain and skipped message keys, ratchet private keys)
   live as plain `Vec<u8>` inside the prost `SessionStructure` and are copied
   when records are decoded, serialized and archived; serialization outputs and
