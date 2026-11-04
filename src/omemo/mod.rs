@@ -24,3 +24,5 @@ pub use store::CryptoStore;
 
 #[cfg(test)]
 mod characterization;
+#[cfg(test)]
+mod interop;
