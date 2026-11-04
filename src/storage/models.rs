@@ -70,17 +70,6 @@ pub struct OmemoSignedPreKey {
 
 #[allow(dead_code)]
 #[derive(Queryable, Debug)]
-pub struct OmemoSenderKey {
-    pub sender_key_pk: i32,
-    pub account: String,
-    pub sender_id: String,
-    pub device_id: i64,
-    pub distribution_id: Vec<u8>,
-    pub sender_key: Vec<u8>,
-}
-
-#[allow(dead_code)]
-#[derive(Queryable, Debug)]
 pub struct OmemoMucRoom {
     pub account: String,
     pub room: String,

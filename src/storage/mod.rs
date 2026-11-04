@@ -48,8 +48,7 @@ impl std::fmt::Display for PasswordMismatch {
 impl std::error::Error for PasswordMismatch {}
 
 pub use models::{
-    OmemoContactDevice, OmemoIdentity, OmemoOwnDevice, OmemoPreKey, OmemoSenderKey, OmemoSession,
-    OmemoSignedPreKey,
+    OmemoContactDevice, OmemoIdentity, OmemoOwnDevice, OmemoPreKey, OmemoSession, OmemoSignedPreKey,
 };
 
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!();
@@ -702,68 +701,6 @@ impl Storage {
             .map_err(signal_storage_display_error())?;
 
         Ok(())
-    }
-
-    pub fn store_omemo_sender_key(
-        &mut self,
-        account: &Account,
-        sender: &libsignal_protocol::ProtocolAddress,
-        distribution_id: uuid::Uuid,
-        sender_key: &libsignal_protocol::SenderKeyRecord,
-    ) -> Result<()> {
-        use schema::omemo_sender_key;
-        log::debug!("Store sender key {sender}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
-        diesel::insert_into(omemo_sender_key::table)
-            .values((
-                omemo_sender_key::account.eq(account.to_string()),
-                omemo_sender_key::sender_id.eq(sender.name()),
-                omemo_sender_key::device_id.eq(i64::from(u32::from(sender.device_id()))),
-                omemo_sender_key::distribution_id.eq(distribution_id.as_bytes().to_vec()),
-                omemo_sender_key::sender_key.eq(sender_key.serialize()?.clone()),
-            ))
-            .on_conflict((
-                omemo_sender_key::account,
-                omemo_sender_key::sender_id,
-                omemo_sender_key::device_id,
-                omemo_sender_key::distribution_id,
-            ))
-            .do_update()
-            .set(omemo_sender_key::sender_key.eq(sender_key.serialize()?.clone()))
-            .execute(&mut conn)
-            .map_err(signal_storage_display_error())?;
-
-        Ok(())
-    }
-
-    pub fn load_omemo_sender_key(
-        &mut self,
-        account: &Account,
-        sender: &libsignal_protocol::ProtocolAddress,
-        distribution_id: uuid::Uuid,
-    ) -> Result<Option<libsignal_protocol::SenderKeyRecord>> {
-        use schema::omemo_sender_key;
-        log::debug!("Load sender key {sender}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
-
-        Ok(omemo_sender_key::table
-            .filter(omemo_sender_key::account.eq(account.to_string()))
-            .filter(omemo_sender_key::sender_id.eq(sender.name()))
-            .filter(omemo_sender_key::device_id.eq(i64::from(u32::from(sender.device_id()))))
-            .filter(omemo_sender_key::distribution_id.eq(distribution_id.as_bytes().to_vec()))
-            .first(&mut conn)
-            .optional()
-            .map_err(signal_storage_display_error())?
-            .map(|sender_key: OmemoSenderKey| {
-                libsignal_protocol::SenderKeyRecord::deserialize(&sender_key.sender_key)
-            })
-            .transpose()?)
     }
 
     pub fn save_message_cleartext(
@@ -1442,32 +1379,6 @@ impl libsignal_protocol::SignedPreKeyStore for SignalStorage {
     ) -> libsignal_protocol::error::Result<()> {
         self.storage
             .save_omemo_signed_pre_key(&self.account, signed_pre_key_id, signed_pre_key)
-            .map_err(signal_storage_display_error())
-    }
-}
-
-#[async_trait(?Send)]
-impl libsignal_protocol::SenderKeyStore for SignalStorage {
-    async fn store_sender_key(
-        &mut self,
-        sender: &libsignal_protocol::ProtocolAddress,
-        distribution_id: uuid::Uuid,
-        sender_key: &libsignal_protocol::SenderKeyRecord,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<()> {
-        self.storage
-            .store_omemo_sender_key(&self.account, sender, distribution_id, sender_key)
-            .map_err(signal_storage_display_error())
-    }
-
-    async fn load_sender_key(
-        &mut self,
-        sender: &libsignal_protocol::ProtocolAddress,
-        distribution_id: uuid::Uuid,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<Option<libsignal_protocol::SenderKeyRecord>> {
-        self.storage
-            .load_omemo_sender_key(&self.account, sender, distribution_id)
             .map_err(signal_storage_display_error())
     }
 }
