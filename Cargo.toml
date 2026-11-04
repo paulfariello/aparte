@@ -20,11 +20,13 @@ insecure-xmpp = ["tokio-xmpp/insecure-tcp"]
 proc-cpu-tests = []
 
 [dependencies]
+aes = "0.7.5"
 aes-gcm = "0.10.3"
 argon2 = "0.5"
 anyhow = "^1.0"
 async-trait = "0.1.41" # same as libsignal
 backtrace = "^0.3"
+block-modes = "0.8.1"
 base64 = "0.21.7"
 bytes = "^0.5"
 chrono = { version = "^0.4", features = ["unstable-locales"] }
