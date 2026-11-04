@@ -1,6 +1,6 @@
 use std::convert::TryFrom;
 
-use hmac::{Hmac, Mac, NewMac};
+use hmac::{Hmac, KeyInit, Mac};
 use prost::Message;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;

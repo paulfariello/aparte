@@ -1,8 +1,8 @@
 use std::convert::TryFrom;
 
+use aes::cipher::block_padding::Pkcs7;
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use aes::Aes256;
-use block_modes::block_padding::Pkcs7;
-use block_modes::{BlockMode, Cbc};
 use rand::{CryptoRng, Rng};
 
 use super::address::{PreKeyId, ProtocolAddress};
@@ -14,18 +14,16 @@ use super::session::process_prekey;
 use super::state::{SessionRecord, SessionState, MAX_FORWARD_JUMPS, MAX_MESSAGE_KEYS};
 use super::store::CryptoStore;
 
-type AesCbc = Cbc<Aes256, Pkcs7>;
-
 fn aes_cbc_encrypt(keys: &MessageKeys, plaintext: &[u8]) -> Vec<u8> {
-    AesCbc::new_from_slices(&*keys.cipher_key, &*keys.iv)
+    cbc::Encryptor::<Aes256>::new_from_slices(&*keys.cipher_key, &*keys.iv)
         .expect("message keys have fixed lengths")
-        .encrypt_vec(plaintext)
+        .encrypt_padded_vec::<Pkcs7>(plaintext)
 }
 
 fn aes_cbc_decrypt(keys: &MessageKeys, ciphertext: &[u8]) -> Result<Vec<u8>> {
-    AesCbc::new_from_slices(&*keys.cipher_key, &*keys.iv)
+    cbc::Decryptor::<Aes256>::new_from_slices(&*keys.cipher_key, &*keys.iv)
         .expect("message keys have fixed lengths")
-        .decrypt_vec(ciphertext)
+        .decrypt_padded_vec::<Pkcs7>(ciphertext)
         .map_err(|_| Error::InvalidMessage("bad padding"))
 }
 

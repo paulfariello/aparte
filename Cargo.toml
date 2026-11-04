@@ -20,12 +20,12 @@ insecure-xmpp = ["tokio-xmpp/insecure-tcp"]
 proc-cpu-tests = []
 
 [dependencies]
-aes = "0.7.5"
+aes = "0.9"
 aes-gcm = "0.10.3"
 argon2 = "0.5"
 anyhow = "^1.0"
 backtrace = "^0.3"
-block-modes = "0.8.1"
+cbc = { version = "0.2", features = ["alloc"] }
 base64 = "0.21.7"
 bytes = "^0.5"
 chrono = { version = "^0.4", features = ["unstable-locales"] }
@@ -38,8 +38,8 @@ dirs = "^2.0"
 flexi_logger = "^0.27"
 futures = "^0.3"
 fuzzy-matcher = "^0.3"
-hkdf = "0.11"
-hmac = "0.11"
+hkdf = "0.13"
+hmac = "0.13"
 hsluv = "^0.1"
 image = { version = "0.25.1", optional = true }
 itertools = "0.12.1"
@@ -54,8 +54,8 @@ secrecy = { version = "0.8.0", features = ["serde"] }
 serde = { version = "^1.0", features = ["derive"] }
 sha1 = "0.10.6"
 sixel-image = { git = "https://github.com/paulfariello/sixel-image.git", branch = "feat/from-parts", optional = true }
-sha2 = "0.9"
-subtle = "2.4"
+sha2 = "0.11"
+subtle = "2.6"
 terminus = { path = "terminus" }
 crossterm = { version = "0.28", features = ["event-stream"] }
 textwrap = "^0.12"

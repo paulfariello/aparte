@@ -62,7 +62,7 @@ impl PublicKey {
         hash.update(&signature[..32]);
         hash.update(a.compress().as_bytes());
         hash.update(message);
-        let h = Scalar::from_hash(hash);
+        let h = scalar_from_hash(hash);
         let r_check =
             EdwardsPoint::vartime_double_scalar_mul_basepoint(&h, &-a, &Scalar::from_bits(s));
         r_check.compress().as_bytes().ct_eq(&signature[..32]).into()
@@ -126,14 +126,14 @@ impl PrivateKey {
         hash1.update(*self.0);
         hash1.update(message);
         hash1.update(nonce);
-        let mut r = Scalar::from_hash(hash1);
+        let mut r = scalar_from_hash(hash1);
         let big_r = (&r * &ED25519_BASEPOINT_TABLE).compress();
 
         let mut hash = Sha512::new();
         hash.update(big_r.as_bytes());
         hash.update(big_a.as_bytes());
         hash.update(message);
-        let h = Scalar::from_hash(hash);
+        let h = scalar_from_hash(hash);
         let s = h * a + r;
 
         let mut signature = [0u8; SIGNATURE_LEN];
@@ -177,4 +177,8 @@ fn clamp(mut raw: [u8; KEY_LEN]) -> [u8; KEY_LEN] {
     raw[31] &= 127;
     raw[31] |= 64;
     raw
+}
+
+fn scalar_from_hash(hash: Sha512) -> Scalar {
+    Scalar::from_bytes_mod_order_wide(&hash.finalize().into())
 }
