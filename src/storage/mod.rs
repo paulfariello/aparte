@@ -956,6 +956,290 @@ mod tests {
             "expected PasswordMismatch, got: {err}"
         );
     }
+
+    mod omemo_store {
+        use super::*;
+        use futures::executor::block_on;
+        use libsignal_protocol::{
+            message_decrypt, message_encrypt, process_prekey_bundle, CiphertextMessage, DeviceId,
+            IdentityKeyPair, IdentityKeyStore, InMemSignalProtocolStore, KeyPair, PreKeyBundle,
+            PreKeyRecord, PreKeyStore, ProtocolAddress, SessionStore, SignedPreKeyRecord,
+            SignedPreKeyStore,
+        };
+        use rand::thread_rng;
+
+        const OWN_DEVICE: u32 = 4242;
+        const ALICE_DEVICE: u32 = 7;
+
+        fn own_account() -> Account {
+            Account::from_str("bob@example.org/aparte_AAAAA").unwrap()
+        }
+
+        fn alice_address() -> ProtocolAddress {
+            ProtocolAddress::new(
+                "alice@example.org".to_string(),
+                DeviceId::from(ALICE_DEVICE),
+            )
+        }
+
+        fn own_address() -> ProtocolAddress {
+            ProtocolAddress::new("bob@example.org".to_string(), DeviceId::from(OWN_DEVICE))
+        }
+
+        struct Provisioned {
+            signal: SignalStorage,
+            _file: tempfile::NamedTempFile,
+            identity: IdentityKeyPair,
+            signed_pre_key: KeyPair,
+            signature: Vec<u8>,
+            pre_key: KeyPair,
+        }
+
+        fn provision() -> Provisioned {
+            let (mut storage, file) = make_storage();
+            let account = own_account();
+            let mut rng = thread_rng();
+            let identity = IdentityKeyPair::generate(&mut rng);
+            storage
+                .set_omemo_current_device(&account, OWN_DEVICE, identity.serialize().to_vec())
+                .unwrap();
+            let mut signal = SignalStorage::new(account, storage);
+
+            let pre_key = KeyPair::generate(&mut rng);
+            block_on(signal.save_pre_key(1.into(), &PreKeyRecord::new(1.into(), &pre_key), None))
+                .unwrap();
+            let signed_pre_key = KeyPair::generate(&mut rng);
+            let signature = identity
+                .private_key()
+                .calculate_signature(&signed_pre_key.public_key.serialize(), &mut rng)
+                .unwrap()
+                .to_vec();
+            block_on(signal.save_signed_pre_key(
+                0.into(),
+                &SignedPreKeyRecord::new(0.into(), 1_700_000_000, &signed_pre_key, &signature),
+                None,
+            ))
+            .unwrap();
+
+            Provisioned {
+                signal,
+                _file: file,
+                identity,
+                signed_pre_key,
+                signature,
+                pre_key,
+            }
+        }
+
+        fn alice() -> InMemSignalProtocolStore {
+            InMemSignalProtocolStore::new(
+                IdentityKeyPair::generate(&mut thread_rng()),
+                ALICE_DEVICE,
+            )
+            .unwrap()
+        }
+
+        fn bundle_of(p: &Provisioned) -> PreKeyBundle {
+            PreKeyBundle::new(
+                0,
+                OWN_DEVICE.into(),
+                Some((1.into(), p.pre_key.public_key)),
+                0.into(),
+                p.signed_pre_key.public_key,
+                p.signature.clone(),
+                *p.identity.identity_key(),
+            )
+            .unwrap()
+        }
+
+        fn alice_encrypt(
+            alice: &mut InMemSignalProtocolStore,
+            plaintext: &[u8],
+        ) -> CiphertextMessage {
+            block_on(message_encrypt(
+                plaintext,
+                &own_address(),
+                &mut alice.session_store,
+                &mut alice.identity_store,
+                None,
+            ))
+            .unwrap()
+        }
+
+        fn own_decrypt(
+            signal: &SignalStorage,
+            message: &CiphertextMessage,
+        ) -> Result<Vec<u8>, libsignal_protocol::SignalProtocolError> {
+            let (mut sessions, mut identities, mut pre_keys, mut signed_pre_keys) = (
+                signal.clone(),
+                signal.clone(),
+                signal.clone(),
+                signal.clone(),
+            );
+            block_on(message_decrypt(
+                message,
+                &alice_address(),
+                &mut sessions,
+                &mut identities,
+                &mut pre_keys,
+                &mut signed_pre_keys,
+                &mut thread_rng(),
+                None,
+            ))
+        }
+
+        #[test]
+        fn own_identity_key_pair_roundtrips_through_storage() {
+            let p = provision();
+            let stored = block_on(p.signal.get_identity_key_pair(None)).unwrap();
+            assert_eq!(stored.serialize(), p.identity.serialize());
+            assert_eq!(
+                block_on(p.signal.get_local_registration_id(None)).unwrap(),
+                OWN_DEVICE
+            );
+        }
+
+        #[test]
+        fn remote_identity_is_stored_and_trusted_on_first_use_only() {
+            let mut p = provision();
+            let first = *IdentityKeyPair::generate(&mut thread_rng()).identity_key();
+            let other = *IdentityKeyPair::generate(&mut thread_rng()).identity_key();
+            let address = alice_address();
+            let direction = || libsignal_protocol::Direction::Receiving;
+
+            assert!(block_on(
+                p.signal
+                    .is_trusted_identity(&address, &first, direction(), None)
+            )
+            .unwrap());
+            assert!(!block_on(p.signal.save_identity(&address, &first, None)).unwrap());
+            assert_eq!(
+                block_on(p.signal.get_identity(&address, None)).unwrap(),
+                Some(first)
+            );
+            assert!(block_on(
+                p.signal
+                    .is_trusted_identity(&address, &first, direction(), None)
+            )
+            .unwrap());
+            assert!(!block_on(
+                p.signal
+                    .is_trusted_identity(&address, &other, direction(), None)
+            )
+            .unwrap());
+            assert!(block_on(p.signal.save_identity(&address, &other, None)).unwrap());
+            assert_eq!(
+                block_on(p.signal.get_identity(&address, None)).unwrap(),
+                Some(other)
+            );
+        }
+
+        #[test]
+        fn pre_key_and_signed_pre_key_roundtrip_through_storage() {
+            let p = provision();
+            let pre_key = block_on(p.signal.get_pre_key(1.into(), None)).unwrap();
+            assert_eq!(pre_key.public_key().unwrap(), p.pre_key.public_key);
+            assert_eq!(
+                pre_key.private_key().unwrap().serialize(),
+                p.pre_key.private_key.serialize()
+            );
+            assert_eq!(
+                p.signal
+                    .storage
+                    .get_all_omemo_pre_key(&own_account())
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            let signed = block_on(p.signal.get_signed_pre_key(0.into(), None)).unwrap();
+            assert_eq!(signed.public_key().unwrap(), p.signed_pre_key.public_key);
+            assert_eq!(signed.signature().unwrap(), p.signature);
+            assert_eq!(signed.timestamp().unwrap(), 1_700_000_000);
+        }
+
+        #[test]
+        fn removed_pre_key_is_gone_and_flagged() {
+            let mut p = provision();
+            block_on(p.signal.remove_pre_key(1.into(), None)).unwrap();
+            assert!(block_on(p.signal.get_pre_key(1.into(), None)).is_err());
+            assert!(p
+                .signal
+                .deleted_pre_keys
+                .load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        #[test]
+        fn incoming_prekey_message_establishes_a_persisted_session() {
+            let p = provision();
+            let mut alice = alice();
+            block_on(process_prekey_bundle(
+                &own_address(),
+                &mut alice.session_store,
+                &mut alice.identity_store,
+                &bundle_of(&p),
+                &mut thread_rng(),
+                None,
+            ))
+            .unwrap();
+
+            let first = alice_encrypt(&mut alice, b"hello bob");
+            assert_eq!(own_decrypt(&p.signal, &first).unwrap(), b"hello bob");
+
+            assert!(block_on(p.signal.get_pre_key(1.into(), None)).is_err());
+            assert!(block_on(p.signal.load_session(&alice_address(), None))
+                .unwrap()
+                .is_some());
+            assert!(block_on(p.signal.get_identity(&alice_address(), None))
+                .unwrap()
+                .is_some());
+        }
+
+        #[test]
+        fn conversation_continues_after_reopening_storage() {
+            let p = provision();
+            let mut alice = alice();
+            block_on(process_prekey_bundle(
+                &own_address(),
+                &mut alice.session_store,
+                &mut alice.identity_store,
+                &bundle_of(&p),
+                &mut thread_rng(),
+                None,
+            ))
+            .unwrap();
+            let first = alice_encrypt(&mut alice, b"one");
+            own_decrypt(&p.signal, &first).unwrap();
+
+            let reopened = SignalStorage::new(own_account(), p.signal.storage.clone());
+            let mut bob_sessions = reopened.clone();
+            let mut bob_identities = reopened.clone();
+            let reply = block_on(message_encrypt(
+                b"two",
+                &alice_address(),
+                &mut bob_sessions,
+                &mut bob_identities,
+                None,
+            ))
+            .unwrap();
+            let decrypted = block_on(message_decrypt(
+                &reply,
+                &own_address(),
+                &mut alice.session_store,
+                &mut alice.identity_store,
+                &mut alice.pre_key_store,
+                &mut alice.signed_pre_key_store,
+                &mut thread_rng(),
+                None,
+            ))
+            .unwrap();
+            assert_eq!(decrypted, b"two");
+
+            let third = alice_encrypt(&mut alice, b"three");
+            assert!(matches!(third, CiphertextMessage::SignalMessage(_)));
+            assert_eq!(own_decrypt(&reopened, &third).unwrap(), b"three");
+        }
+    }
 }
 
 fn signal_storage_error<T>(

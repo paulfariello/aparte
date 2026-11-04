@@ -23,6 +23,7 @@ mod i18n;
 #[cfg(feature = "image")]
 mod image;
 mod mods;
+mod omemo;
 mod storage;
 mod word;
 
