@@ -11,7 +11,7 @@ use libsignal_protocol::{
     PreKeySignalMessage, PreKeyStore, ProtocolAddress, PublicKey, SignalMessage,
     SignedPreKeyRecord, SignedPreKeyStore,
 };
-use rand::{random, thread_rng};
+use rand07::{random, thread_rng};
 use xmpp_parsers::{jid::BareJid, legacy_omemo};
 
 /// Keys and libsignal store for a simulated remote contact in tests.

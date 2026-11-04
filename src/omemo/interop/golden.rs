@@ -37,7 +37,7 @@ fn session_written_by_libsignal_decrypts_and_reserializes_identically() {
         &native::CiphertextMessage::RatchetMessage(message),
         &bob,
         &mut store,
-        &mut thread_rng(),
+        &mut rng(),
     )
     .unwrap();
     assert_eq!(plaintext, b"golden plaintext");
@@ -98,7 +98,7 @@ fn regenerate_fixture() {
         .public_key()
         .serialize();
 
-    let kp = oracle::KeyPair::generate(&mut thread_rng());
+    let kp = oracle::KeyPair::generate(&mut oracle_rng());
     let pre_key = oracle::PreKeyRecord::new(9.into(), &kp);
     let signed = oracle::SignedPreKeyRecord::new(4.into(), FIXED_TIMESTAMP, &kp, &[7u8; 64]);
 

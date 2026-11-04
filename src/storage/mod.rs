@@ -882,7 +882,7 @@ mod tests {
             message_decrypt, message_encrypt, process_prekey_bundle, CiphertextMessage, DeviceId,
             KeyPair, PreKeyBundle,
         };
-        use rand::thread_rng;
+        use rand::rng;
 
         const FIXED_TIMESTAMP: u64 = 1_700_000_000;
 
@@ -899,7 +899,7 @@ mod tests {
         fn provision(jid: &str, device_id: u32) -> Device {
             let (mut storage, file) = make_storage();
             let account = Account::from_str(&format!("{jid}/aparte_AAAAA")).unwrap();
-            let mut rng = thread_rng();
+            let mut rng = rng();
             let identity = IdentityKeyPair::generate(&mut rng);
             storage
                 .set_omemo_current_device(&account, device_id, identity.serialize().to_vec())
@@ -939,13 +939,8 @@ mod tests {
         }
 
         fn start_session(from: &mut Device, to: &Device) {
-            process_prekey_bundle(
-                &to.address,
-                &mut from.omemo,
-                &bundle_of(to),
-                &mut thread_rng(),
-            )
-            .unwrap();
+            process_prekey_bundle(&to.address, &mut from.omemo, &bundle_of(to), &mut rng())
+                .unwrap();
         }
 
         fn encrypt(from: &mut Device, to: &Device, plaintext: &[u8]) -> CiphertextMessage {
@@ -957,7 +952,7 @@ mod tests {
             from: &Device,
             message: &CiphertextMessage,
         ) -> OmemoResult<Vec<u8>> {
-            message_decrypt(message, &from.address, &mut to.omemo, &mut thread_rng())
+            message_decrypt(message, &from.address, &mut to.omemo, &mut rng())
                 .map(|(plaintext, _)| plaintext)
         }
 
@@ -985,8 +980,8 @@ mod tests {
         #[test]
         fn remote_identity_is_stored_and_trusted_on_first_use_only() {
             let (alice, mut bob) = devices();
-            let first = *IdentityKeyPair::generate(&mut thread_rng()).identity_key();
-            let other = *IdentityKeyPair::generate(&mut thread_rng()).identity_key();
+            let first = *IdentityKeyPair::generate(&mut rng()).identity_key();
+            let other = *IdentityKeyPair::generate(&mut rng()).identity_key();
             let address = &alice.address;
 
             assert!(bob.omemo.is_trusted_identity(address, &first).unwrap());
@@ -1013,8 +1008,8 @@ mod tests {
         #[test]
         fn identity_is_saved_if_trusted_on_first_use_only() {
             let (alice, mut bob) = devices();
-            let first = *IdentityKeyPair::generate(&mut thread_rng()).identity_key();
-            let other = *IdentityKeyPair::generate(&mut thread_rng()).identity_key();
+            let first = *IdentityKeyPair::generate(&mut rng()).identity_key();
+            let other = *IdentityKeyPair::generate(&mut rng()).identity_key();
             let address = &alice.address;
             let stored = |bob: &Device| {
                 bob.omemo

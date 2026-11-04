@@ -14,7 +14,7 @@ use aes_gcm::{
 };
 use anyhow::{anyhow, Context, Result};
 use itertools::Itertools;
-use rand::{random, seq::SliceRandom, thread_rng};
+use rand::{random, rng, seq::IndexedRandom};
 use tokio_xmpp::IqResponse;
 
 //use xmpp_parsers::ns;
@@ -275,7 +275,7 @@ impl OmemoEngine {
             .as_ref()
             .ok_or(anyhow!("No prekey in bundle"))?
             .keys
-            .choose(&mut thread_rng())
+            .choose(&mut rng())
             .ok_or(anyhow!("No prekey in bundle"))?;
 
         let prekey_bundle = PreKeyBundle {
@@ -302,7 +302,7 @@ impl OmemoEngine {
             &address,
             &mut self.omemo_storage,
             &prekey_bundle,
-            &mut thread_rng(),
+            &mut rng(),
         )?;
 
         Ok(())
@@ -586,7 +586,7 @@ impl CryptoEngineTrait for MucOmemoEngine {
             &ciphertext_message,
             &remote_address,
             &mut self.omemo_storage,
-            &mut thread_rng(),
+            &mut rng(),
         )?;
 
         if used_pre_key.is_some() {
@@ -772,7 +772,7 @@ impl CryptoEngineTrait for OmemoEngine {
             &ciphertext_message,
             &remote_address,
             &mut self.omemo_storage,
-            &mut thread_rng(),
+            &mut rng(),
         )?;
 
         if used_pre_key.is_some() {
@@ -998,7 +998,7 @@ impl OmemoMod {
 
         // XEP 0384 4.1 The Device ID is a randomly generated integer between 1 and 2^31 - 1.
         let device_id: DeviceId = random::<u32>() % (2u32.pow(31) - 1) + 1;
-        let identity_key_pair = IdentityKeyPair::generate(&mut thread_rng());
+        let identity_key_pair = IdentityKeyPair::generate(&mut rng());
         let own_device = aparte.storage.set_omemo_current_device(
             account,
             device_id,
@@ -1006,7 +1006,7 @@ impl OmemoMod {
         )?;
 
         let pre_keys = (1..101)
-            .map(|i| (i, KeyPair::generate(&mut thread_rng())))
+            .map(|i| (i, KeyPair::generate(&mut rng())))
             .collect::<Vec<(u32, KeyPair)>>();
 
         for (i, pre_key) in &pre_keys {
@@ -1020,7 +1020,7 @@ impl OmemoMod {
             SignedPreKeyId::from(0),
             chrono::Local::now().timestamp().try_into().unwrap(),
             &identity_key_pair,
-            &mut thread_rng(),
+            &mut rng(),
         ))?;
 
         crate::info!(
@@ -1690,7 +1690,7 @@ impl OmemoMod {
                 // Generate fresh prekeys and persist them so we can decrypt later.
                 let mut new_keys: Vec<(u32, PublicKey)> = Vec::with_capacity(needed as usize);
                 for (next_id, _) in (first_id..).zip(0..needed) {
-                    let key_pair = KeyPair::generate(&mut thread_rng());
+                    let key_pair = KeyPair::generate(&mut rng());
                     let public_key = key_pair.public_key;
                     omemo_store
                         .save_pre_key(&PreKeyRecord {
@@ -2287,8 +2287,8 @@ mod tests {
     #[test]
     fn bundle_publish_uses_open_access_model() {
         let jid = BareJid::new("user@localhost").unwrap();
-        let identity_key_pair = IdentityKeyPair::generate(&mut thread_rng());
-        let signed_pre_key = KeyPair::generate(&mut thread_rng());
+        let identity_key_pair = IdentityKeyPair::generate(&mut rng());
+        let signed_pre_key = KeyPair::generate(&mut rng());
 
         let iq = OmemoMod::publish_bundle_iq(
             &jid,

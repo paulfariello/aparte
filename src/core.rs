@@ -21,7 +21,7 @@ use chrono::{DateTime, FixedOffset, Local as LocalTz};
 use crossterm::{event::KeyEvent, execute, terminal};
 use futures::stream::StreamExt;
 use radix_trie::{Trie, TrieCommon};
-use rand::Rng;
+use rand::RngExt;
 use secrecy::ExposeSecret;
 use std::cell::{Ref, RefCell, RefMut};
 use std::time::Duration;
@@ -1446,9 +1446,10 @@ impl Aparte {
         let account: Account = match Jid::from_str(&connection_info.jid).map(Jid::try_into_full) {
             Ok(Ok(full_jid)) => full_jid,
             Ok(Err(bare_jid)) => {
-                let rand_string: String = rand::thread_rng()
-                    .sample_iter(&rand::distributions::Alphanumeric)
+                let rand_string: String = rand::rng()
+                    .sample_iter(&rand::distr::Alphanumeric)
                     .take(5)
+                    .map(char::from)
                     .collect();
                 bare_jid
                     .with_resource_str(&format!("aparte_{rand_string}"))

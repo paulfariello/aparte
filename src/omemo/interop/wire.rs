@@ -16,7 +16,7 @@ fn stored_session<P: Party, R: Party>(owner: &P, remote: &R) -> proto::SessionSt
 
 #[test]
 fn public_keys_are_prefixed_by_the_curve25519_type() {
-    let pair = native::KeyPair::generate(&mut thread_rng());
+    let pair = native::KeyPair::generate(&mut rng());
     let bytes = pair.public_key.serialize();
     assert_eq!(bytes[0], 0x05);
     assert_eq!(
@@ -28,7 +28,7 @@ fn public_keys_are_prefixed_by_the_curve25519_type() {
 
 #[test]
 fn identity_key_pair_serializes_as_protobuf_public_then_private() {
-    let pair = native::IdentityKeyPair::generate(&mut thread_rng());
+    let pair = native::IdentityKeyPair::generate(&mut rng());
     let mut expected = vec![0x0a, 33];
     expected.extend_from_slice(&pair.public_key().serialize());
     expected.extend_from_slice(&[0x12, 32]);
@@ -38,7 +38,7 @@ fn identity_key_pair_serializes_as_protobuf_public_then_private() {
 
 #[test]
 fn signed_pre_key_signature_verifies_under_identity_only_for_its_message() {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let identity = native::IdentityKeyPair::generate(&mut rng);
     let message = native::KeyPair::generate(&mut rng).public_key.serialize();
     let signature = identity
@@ -112,7 +112,7 @@ fn ratchet_steps_on_every_change_of_direction() {
 
 #[test]
 fn key_records_roundtrip_their_fields() {
-    let kp = native::KeyPair::generate(&mut thread_rng());
+    let kp = native::KeyPair::generate(&mut rng());
     let pre_key = native::PreKeyRecord {
         id: 7.into(),
         key_pair: kp.clone(),
@@ -169,7 +169,7 @@ fn decrypt_reports_the_consumed_one_time_pre_key() {
         &prekey_message,
         &native_addr(&alice.address()),
         &mut bob.store,
-        &mut thread_rng(),
+        &mut rng(),
     )
     .unwrap();
     assert_eq!(used_pre_key, Some(1.into()));
@@ -180,7 +180,7 @@ fn decrypt_reports_the_consumed_one_time_pre_key() {
         &plain_message,
         &native_addr(&bob.address()),
         &mut alice.store,
-        &mut thread_rng(),
+        &mut rng(),
     )
     .unwrap();
     assert_eq!(used_pre_key, None);

@@ -7,7 +7,8 @@ use std::convert::TryFrom;
 use futures::executor::block_on;
 use libsignal_protocol as oracle;
 use rand::seq::SliceRandom;
-use rand::{thread_rng, Rng};
+use rand::{rng, RngExt};
+use rand07::thread_rng as oracle_rng;
 
 use super::error::{Error, Result};
 use super::message::{PreKeyMessage, RatchetMessage};
@@ -198,7 +199,7 @@ impl Native {
 
 impl Party for Native {
     fn generate(name: &str, device: u32) -> Self {
-        let mut rng = thread_rng();
+        let mut rng = rng();
         let identity = native::IdentityKeyPair::generate(&mut rng);
         let mut store = MemStore {
             identity_pair: identity.serialize().to_vec(),
@@ -310,13 +311,8 @@ impl Party for Native {
             signed_pre_key_signature: b.signature.clone(),
             identity_key: native::IdentityKey::decode(&b.identity).map_err(|e| e.to_string())?,
         };
-        native::process_prekey_bundle(
-            &native_addr(remote),
-            &mut self.store,
-            &bundle,
-            &mut thread_rng(),
-        )
-        .map_err(|e| e.to_string())
+        native::process_prekey_bundle(&native_addr(remote), &mut self.store, &bundle, &mut rng())
+            .map_err(|e| e.to_string())
     }
 
     fn encrypt(&mut self, remote: &Address, plaintext: &[u8]) -> Msg {
@@ -331,14 +327,9 @@ impl Party for Native {
     fn decrypt(&mut self, remote: &Address, msg: &Msg) -> std::result::Result<Vec<u8>, String> {
         let message =
             native::CiphertextMessage::parse(msg.prekey, &msg.bytes).map_err(|e| e.to_string())?;
-        native::message_decrypt(
-            &message,
-            &native_addr(remote),
-            &mut self.store,
-            &mut thread_rng(),
-        )
-        .map(|(plaintext, _)| plaintext)
-        .map_err(|e| e.to_string())
+        native::message_decrypt(&message, &native_addr(remote), &mut self.store, &mut rng())
+            .map(|(plaintext, _)| plaintext)
+            .map_err(|e| e.to_string())
     }
 
     fn has_pre_key(&self, id: u32) -> bool {
@@ -361,7 +352,7 @@ fn oracle_addr(remote: &Address) -> oracle::ProtocolAddress {
 impl Party for Oracle {
     fn generate(name: &str, device: u32) -> Self {
         use oracle::{PreKeyStore as _, SignedPreKeyStore as _};
-        let mut rng = thread_rng();
+        let mut rng = oracle_rng();
         let identity = oracle::IdentityKeyPair::generate(&mut rng);
         let mut store = oracle::InMemSignalProtocolStore::new(identity, device).unwrap();
         let spk = oracle::KeyPair::generate(&mut rng);
@@ -516,7 +507,7 @@ impl Party for Oracle {
             &mut self.store.session_store,
             &mut self.store.identity_store,
             &bundle,
-            &mut thread_rng(),
+            &mut oracle_rng(),
             None,
         ))
         .map_err(|e| e.to_string())
@@ -562,7 +553,7 @@ impl Party for Oracle {
             &mut self.store.identity_store,
             &mut self.store.pre_key_store,
             &mut self.store.signed_pre_key_store,
-            &mut thread_rng(),
+            &mut oracle_rng(),
             None,
         ))
         .map_err(|e| e.to_string())
@@ -635,7 +626,7 @@ fn prekey_messages_delivered_out_of_order<A: Party, B: Party>() {
 
 fn long_conversation_with_shuffled_delivery<A: Party, B: Party>() {
     let (mut alice, mut bob) = connected::<A, B>();
-    let mut rng = thread_rng();
+    let mut rng = rng();
 
     let mut held_for_bob: Vec<(Msg, Vec<u8>)> = Vec::new();
     let mut held_for_alice: Vec<(Msg, Vec<u8>)> = Vec::new();
@@ -644,7 +635,7 @@ fn long_conversation_with_shuffled_delivery<A: Party, B: Party>() {
 
     for round in 0..60 {
         let alice_turn = round % 2 == 0 || !bob_ready;
-        let burst = rng.gen_range(1, 5);
+        let burst = rng.random_range(1..5);
         let mut batch: Vec<(Msg, Vec<u8>)> = Vec::new();
         for _ in 0..burst {
             counter += 1;
@@ -657,7 +648,7 @@ fn long_conversation_with_shuffled_delivery<A: Party, B: Party>() {
             batch.push((msg, text));
         }
         batch.shuffle(&mut rng);
-        let delayed = if batch.len() > 1 && rng.gen_bool(0.3) {
+        let delayed = if batch.len() > 1 && rng.random_bool(0.3) {
             batch.pop()
         } else {
             None
@@ -833,7 +824,7 @@ mod keys {
 
     #[test]
     fn signatures_verify_across_implementations() {
-        let mut rng = thread_rng();
+        let mut rng = rng();
         for _ in 0..50 {
             let native_pair = native::IdentityKeyPair::generate(&mut rng);
             let oracle_pair =
@@ -844,7 +835,9 @@ mod keys {
                 "public key derivation must agree"
             );
 
-            let message: Vec<u8> = (0..rng.gen_range(0, 200)).map(|_| rng.gen()).collect();
+            let message: Vec<u8> = (0..rng.random_range(0..200))
+                .map(|_| rng.random())
+                .collect();
             let by_native = native_pair
                 .private_key()
                 .calculate_signature(&message, &mut rng);
@@ -858,7 +851,7 @@ mod keys {
 
             let by_oracle = oracle_pair
                 .private_key()
-                .calculate_signature(&message, &mut rng)
+                .calculate_signature(&message, &mut oracle_rng())
                 .unwrap();
             assert!(native_pair
                 .public_key()
@@ -877,7 +870,7 @@ mod keys {
 
     #[test]
     fn agreement_matches_the_oracle() {
-        let mut rng = thread_rng();
+        let mut rng = rng();
         let a = native::KeyPair::generate(&mut rng);
         let b = native::KeyPair::generate(&mut rng);
         let ours = a.private_key.calculate_agreement(&b.public_key).unwrap();
@@ -891,7 +884,7 @@ mod keys {
 
     #[test]
     fn identity_and_records_serialize_identically() {
-        let mut rng = thread_rng();
+        let mut rng = rng();
         let pair = native::IdentityKeyPair::generate(&mut rng);
         let theirs = oracle::IdentityKeyPair::try_from(&pair.serialize()[..]).unwrap();
         assert_eq!(pair.serialize(), theirs.serialize());
@@ -947,7 +940,7 @@ mod keys {
     #[test]
     fn accepts_generated_public_keys() {
         for _ in 0..50 {
-            let pair = native::KeyPair::generate(&mut thread_rng());
+            let pair = native::KeyPair::generate(&mut rng());
             assert!(native::PublicKey::deserialize(&pair.public_key.serialize()).is_ok());
         }
     }
