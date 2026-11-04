@@ -13,6 +13,9 @@ use super::error::{Error, Result};
 use super::store::CryptoStore;
 use crate::omemo as native;
 
+mod golden;
+mod wire;
+
 type Address = (String, u32);
 
 const FIXED_TIMESTAMP: u64 = 1_700_000_000;

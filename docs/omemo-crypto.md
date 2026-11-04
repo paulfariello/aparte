@@ -107,8 +107,9 @@ later chore.
 ## Test strategy
 
 1. Characterization suite (committed first, passes against libsignal):
-   `src/omemo/characterization.rs`, storage round-trips in
-   `src/storage/mod.rs`, e2e `tests/omemo.rs`.
+   storage round-trips in `src/storage/mod.rs`, e2e `tests/omemo.rs`. The
+   libsignal-only wire-layout assertions were replaced by the oracle pairings
+   below and now live in `src/omemo/interop/wire.rs`.
 2. Interop with libsignal as dev-dependency oracle, both directions: initiator
    and responder roles, prekey and plain messages, multi-round ratchet,
    out-of-order inside a chain, late message after a ratchet step, replay,

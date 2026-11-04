@@ -23,6 +23,4 @@ pub use state::{PreKeyBundle, PreKeyRecord, SessionRecord, SignedPreKeyRecord};
 pub use store::CryptoStore;
 
 #[cfg(test)]
-mod characterization;
-#[cfg(test)]
 mod interop;
