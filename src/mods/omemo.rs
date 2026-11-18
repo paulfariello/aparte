@@ -818,6 +818,11 @@ pub struct OmemoMod {
     muc_occupant_maps: HashMap<(Account, BareJid), NickToJid>,
 }
 
+/// XEP-0384 4.1: the device id is a random integer between 1 and 2^31 - 1.
+fn random_device_id() -> DeviceId {
+    random::<u32>() % (2u32.pow(31) - 1) + 1
+}
+
 fn new_device_ids(known: &HashSet<DeviceId>, received: &[DeviceId]) -> Vec<DeviceId> {
     received
         .iter()
@@ -996,8 +1001,7 @@ impl OmemoMod {
             .get_mut(account)
             .context("Missing OMEMO store")?;
 
-        // XEP 0384 4.1 The Device ID is a randomly generated integer between 1 and 2^31 - 1.
-        let device_id: DeviceId = random::<u32>() % (2u32.pow(31) - 1) + 1;
+        let device_id = random_device_id();
         let identity_key_pair = IdentityKeyPair::generate(&mut rng());
         let own_device = aparte.storage.set_omemo_current_device(
             account,
