@@ -23,7 +23,6 @@ proc-cpu-tests = []
 aes-gcm = "0.10.3"
 argon2 = "0.5"
 anyhow = "^1.0"
-async-trait = "0.1.41" # same as libsignal
 backtrace = "^0.3"
 base64 = "0.21.7"
 bytes = "^0.5"
@@ -39,13 +38,13 @@ fuzzy-matcher = "^0.3"
 hsluv = "^0.1"
 image = { version = "0.25.1", optional = true }
 itertools = "0.12.1"
-libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.20.0" }
 linked_hash_set = "^0.1"
 log = "^0.4"
 radix_trie = "0.3.0"
-rand = "0.7.3" # same as libsignal
+rand = "0.10"
 reqwest = { version = "0.12.3", optional = true }
 rpassword = "^3.0"
+rusty-ratchet = "0.2"
 secrecy = { version = "0.8.0", features = ["serde"] }
 serde = { version = "^1.0", features = ["derive"] }
 sha1 = "0.10.6"

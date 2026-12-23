@@ -13,12 +13,13 @@ use aes_gcm::{
     Aes128Gcm,
 };
 use anyhow::{anyhow, Context, Result};
-use futures::future::FutureExt;
 use itertools::Itertools;
-use libsignal_protocol::{
-    process_prekey_bundle, CiphertextMessage, IdentityKey, PreKeyBundle, ProtocolAddress, PublicKey,
+use rand::{random, seq::IndexedRandom};
+use rusty_ratchet::{
+    message_decrypt, message_encrypt, process_prekey_bundle, CiphertextMessage, CryptoStore,
+    IdentityKey, IdentityKeyPair, KeyPair, PreKeyBundle, PreKeyId, PreKeyRecord, ProtocolAddress,
+    PublicKey, SignedPreKeyId, SignedPreKeyRecord,
 };
-use rand::{random, seq::SliceRandom, thread_rng};
 use tokio_xmpp::IqResponse;
 
 //use xmpp_parsers::ns;
@@ -45,11 +46,6 @@ use crate::mods::conversation::ConversationMod;
 use crate::mods::disco::DiscoMod;
 use crate::mods::ui::UIMod;
 use crate::storage::{OmemoOwnDevice, SignalStorage, Storage};
-
-use libsignal_protocol::{
-    message_decrypt, message_encrypt, IdentityKeyPair, IdentityKeyStore, KeyPair, PreKeyStore,
-    SignedPreKeyStore,
-};
 
 const KEY_SIZE: usize = 16;
 const MAC_SIZE: usize = 16;
@@ -279,44 +275,35 @@ impl OmemoEngine {
             .as_ref()
             .ok_or(anyhow!("No prekey in bundle"))?
             .keys
-            .choose(&mut thread_rng())
+            .choose(&mut rand::rng())
             .ok_or(anyhow!("No prekey in bundle"))?;
 
-        let prekey_bundle = PreKeyBundle::new(
-            0, // registration_id: u32,
-            device_id.into(),
-            Some((
+        let prekey_bundle = PreKeyBundle {
+            pre_key: Some((
                 prekey.pre_key_id.into(),
                 PublicKey::deserialize(&prekey.data)?,
             )),
             signed_pre_key_id,
-            signed_pre_key,
-            signed_pre_key_signature.clone(),
+            signed_pre_key_public: signed_pre_key,
+            signed_pre_key_signature: signed_pre_key_signature.clone(),
             identity_key,
-        )?;
+        };
 
         log::info!(
             "Blind trust of {address}: {}",
             fingerprint(identity_key.public_key())
         );
 
-        self.signal_storage
-            .save_identity(&address, &identity_key, None)
-            .now_or_never()
-            .ok_or(anyhow!("Cannot trust {address}"))??;
+        self.signal_storage.save_identity(&address, &identity_key)?;
 
         log::debug!("Process {address}'s bundle");
 
         process_prekey_bundle(
             &address,
             &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
             &prekey_bundle,
-            &mut thread_rng(),
-            None,
-        )
-        .now_or_never()
-        .ok_or(anyhow!("Cannot start session with {device_id}"))??;
+            &mut rand::rng(),
+        )?;
 
         Ok(())
     }
@@ -339,21 +326,17 @@ fn sync_bundle_for(aparte: &Aparte, account: &Account) -> Result<()> {
         IdentityKeyPair::try_from(identity.as_ref()).context("Corrupted own identity")?;
 
     let signed_pre_key_id = 0;
-    let signed_pre_key = aparte.storage.get_omemo_signed_pre_key(
-        account,
-        libsignal_protocol::SignedPreKeyId::from(signed_pre_key_id),
-    )?;
-    let signed_pre_key_public = signed_pre_key.public_key()?;
-    let signed_pre_key_signature = signed_pre_key.signature()?;
+    let signed_pre_key = aparte
+        .storage
+        .get_omemo_signed_pre_key(account, SignedPreKeyId::from(signed_pre_key_id))?;
+    let signed_pre_key_public = signed_pre_key.key_pair.public_key;
+    let signed_pre_key_signature = signed_pre_key.signature;
     let pre_keys = aparte
         .storage
         .get_all_omemo_pre_key(account)?
         .into_iter()
-        .map(|pre_key| match (pre_key.id(), pre_key.public_key()) {
-            (Ok(id), Ok(public_key)) => Ok((u32::from(id), public_key)),
-            (Err(e), _) | (_, Err(e)) => Err(e),
-        })
-        .collect::<std::result::Result<Vec<(_, _)>, _>>()?;
+        .map(|pre_key| (u32::from(pre_key.id), pre_key.key_pair.public_key))
+        .collect::<Vec<_>>();
 
     Aparte::spawn({
         let mut aparte = aparte.proxy();
@@ -474,27 +457,14 @@ impl CryptoEngineTrait for MucOmemoEngine {
                     &dek_and_mac,
                     &remote_address,
                     &mut self.signal_storage.clone(),
-                    &mut self.signal_storage.clone(),
-                    None,
                 )
-                .now_or_never()
-                .and_then(|encrypted| match encrypted {
-                    Ok(CiphertextMessage::SignalMessage(msg)) => Some(legacy_omemo::Key {
-                        rid: device.id.try_into().unwrap(),
-                        prekey: false,
-                        data: msg.serialized().to_vec(),
-                    }),
-                    Ok(CiphertextMessage::PreKeySignalMessage(msg)) => Some(legacy_omemo::Key {
-                        rid: device.id.try_into().unwrap(),
-                        prekey: true,
-                        data: msg.serialized().to_vec(),
-                    }),
-                    Ok(_) => unreachable!(),
-                    Err(e) => {
-                        log::error!("Cannot encrypt for {remote_address}: {e}");
-                        None
-                    }
+                .map(|encrypted| legacy_omemo::Key {
+                    rid: device.id.try_into().unwrap(),
+                    prekey: encrypted.is_prekey(),
+                    data: encrypted.serialized().to_vec(),
                 })
+                .map_err(|e| log::error!("Cannot encrypt for {remote_address}: {e}"))
+                .ok()
             })
             .collect();
 
@@ -595,35 +565,22 @@ impl CryptoEngineTrait for MucOmemoEngine {
             .find(|k| i64::from(k.rid) == own_device.id)
             .ok_or(anyhow!("Missing OMEMO key for current device"))?;
 
-        let ciphertext_message = if key.prekey {
-            libsignal_protocol::CiphertextMessage::PreKeySignalMessage(
-                libsignal_protocol::PreKeySignalMessage::try_from(key.data.as_slice())
-                    .context("Invalid prekey signal message")?,
-            )
-        } else {
-            libsignal_protocol::CiphertextMessage::SignalMessage(
-                libsignal_protocol::SignalMessage::try_from(key.data.as_slice())
-                    .context("Invalid signal message")?,
-            )
-        };
+        let ciphertext_message = CiphertextMessage::parse(key.prekey, key.data.as_slice())
+            .context("Invalid OMEMO key message")?;
 
         let remote_address = ProtocolAddress::new(
             sender_jid.to_string(),
-            libsignal_protocol::DeviceId::from(encrypted.header.sid),
+            rusty_ratchet::DeviceId::from(encrypted.header.sid),
         );
 
         let dek_and_mac = message_decrypt(
             &ciphertext_message,
             &remote_address,
             &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
-            &mut thread_rng(),
-            None,
+            &mut rand::rng(),
         )
-        .now_or_never()
-        .ok_or(anyhow!("Cannot decrypt DEK"))??;
+        .context("Cannot decrypt DEK")?
+        .0;
 
         if self
             .signal_storage
@@ -720,29 +677,14 @@ impl CryptoEngineTrait for OmemoEngine {
                     &dek_and_mac,
                     &remote_address,
                     &mut self.signal_storage.clone(),
-                    &mut self.signal_storage.clone(),
-                    None,
                 )
-                .now_or_never()
-                .and_then(|encrypted| match encrypted {
-                    Ok(CiphertextMessage::SignalMessage(msg)) => Some(legacy_omemo::Key {
-                        rid: device.id.try_into().unwrap(),
-                        prekey: false,
-                        data: msg.serialized().to_vec(),
-                    }),
-                    Ok(CiphertextMessage::PreKeySignalMessage(msg)) => Some(legacy_omemo::Key {
-                        rid: device.id.try_into().unwrap(),
-                        prekey: true,
-                        data: msg.serialized().to_vec(),
-                    }),
-                    Ok(_) => {
-                        unreachable!();
-                    }
-                    Err(e) => {
-                        log::error!("Cannot encrypt for {remote_address}: {e}");
-                        None
-                    }
+                .map(|encrypted| legacy_omemo::Key {
+                    rid: device.id.try_into().unwrap(),
+                    prekey: encrypted.is_prekey(),
+                    data: encrypted.serialized().to_vec(),
                 })
+                .map_err(|e| log::error!("Cannot encrypt for {remote_address}: {e}"))
+                .ok()
             })
             .collect();
 
@@ -820,18 +762,8 @@ impl CryptoEngineTrait for OmemoEngine {
 
         log::debug!("Found encrypted DEK for current device ({})", own_device.id);
 
-        let ciphertext_message = if key.prekey {
-            log::debug!("Prekey message");
-            libsignal_protocol::CiphertextMessage::PreKeySignalMessage(
-                libsignal_protocol::PreKeySignalMessage::try_from(key.data.as_slice())
-                    .context("Invalid prekey signal message")?,
-            )
-        } else {
-            libsignal_protocol::CiphertextMessage::SignalMessage(
-                libsignal_protocol::SignalMessage::try_from(key.data.as_slice())
-                    .context("Invalid signal message")?,
-            )
-        };
+        let ciphertext_message = CiphertextMessage::parse(key.prekey, key.data.as_slice())
+            .context("Invalid OMEMO key message")?;
 
         // Use the actual sender's bare JID for the Signal session address.
         // For <sent> carbons from our own other device, message.from is our own
@@ -844,21 +776,17 @@ impl CryptoEngineTrait for OmemoEngine {
             .unwrap_or_else(|| self.contact.to_string());
         let remote_address = ProtocolAddress::new(
             sender_bare,
-            libsignal_protocol::DeviceId::from(encrypted.header.sid),
+            rusty_ratchet::DeviceId::from(encrypted.header.sid),
         );
 
         let dek_and_mac = message_decrypt(
             &ciphertext_message,
             &remote_address,
             &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
-            &mut self.signal_storage.clone(),
-            &mut thread_rng(),
-            None,
+            &mut rand::rng(),
         )
-        .now_or_never()
-        .ok_or(anyhow!("Cannot decrypt DEK"))??;
+        .context("Cannot decrypt DEK")?
+        .0;
 
         if self
             .signal_storage
@@ -1003,22 +931,16 @@ impl OmemoMod {
         let signed_pre_key_id = 0;
         let signed_pre_key = aparte
             .storage
-            .get_omemo_signed_pre_key(
-                &account,
-                libsignal_protocol::SignedPreKeyId::from(signed_pre_key_id),
-            )
+            .get_omemo_signed_pre_key(&account, SignedPreKeyId::from(signed_pre_key_id))
             .context("Can't get stored signed pre key")?;
-        let signed_pre_key_public = signed_pre_key.public_key()?;
-        let signed_pre_key_signature = signed_pre_key.signature()?;
+        let signed_pre_key_public = signed_pre_key.key_pair.public_key;
+        let signed_pre_key_signature = signed_pre_key.signature;
         let pre_keys = aparte
             .storage
             .get_all_omemo_pre_key(&account)?
             .into_iter()
-            .map(|pre_key| match (pre_key.id(), pre_key.public_key()) {
-                (Ok(id), Ok(public_key)) => Ok((u32::from(id), public_key)),
-                (Err(e), _) | (_, Err(e)) => Err(e),
-            })
-            .collect::<std::result::Result<Vec<(_, _)>, _>>()?;
+            .map(|pre_key| (u32::from(pre_key.id), pre_key.key_pair.public_key))
+            .collect::<Vec<_>>();
 
         let signal_store = self.signal_stores.get(&account).unwrap();
         Aparte::spawn({
@@ -1093,50 +1015,29 @@ impl OmemoMod {
 
         // XEP 0384 4.1 The Device ID is a randomly generated integer between 1 and 2^31 - 1.
         let device_id: DeviceId = random::<u32>() % (2u32.pow(31) - 1) + 1;
-        let identity_key_pair = IdentityKeyPair::generate(&mut thread_rng());
+        let identity_key_pair = IdentityKeyPair::generate(&mut rand::rng());
         let own_device = aparte.storage.set_omemo_current_device(
             account,
             device_id,
             identity_key_pair.serialize().to_vec(),
         )?;
 
-        let pre_keys = (1..101)
-            .map(|i| (i, KeyPair::generate(&mut thread_rng())))
-            .collect::<Vec<(u32, KeyPair)>>();
-
         let signed_pre_key_id = 0;
-        let signed_pre_key = KeyPair::generate(&mut thread_rng());
-        let signed_pre_key_signature = identity_key_pair
-            .private_key()
-            .calculate_signature(&signed_pre_key.public_key.serialize(), &mut thread_rng())?;
+        let signed_pre_key = SignedPreKeyRecord::generate(
+            SignedPreKeyId::from(signed_pre_key_id),
+            chrono::Local::now().timestamp().try_into().unwrap(),
+            &identity_key_pair,
+            &mut rand::rng(),
+        );
 
-        for (i, pre_key) in &pre_keys {
-            signal_storage
-                .save_pre_key(
-                    libsignal_protocol::PreKeyId::from(*i),
-                    &libsignal_protocol::PreKeyRecord::new(
-                        libsignal_protocol::PreKeyId::from(*i),
-                        pre_key,
-                    ),
-                    None,
-                )
-                .now_or_never()
-                .ok_or(anyhow!("Cannot save pre_keys"))??;
+        for i in 1..101 {
+            signal_storage.save_pre_key(&PreKeyRecord {
+                id: PreKeyId::from(i),
+                key_pair: KeyPair::generate(&mut rand::rng()),
+            })?;
         }
 
-        signal_storage
-            .save_signed_pre_key(
-                libsignal_protocol::SignedPreKeyId::from(signed_pre_key_id),
-                &libsignal_protocol::SignedPreKeyRecord::new(
-                    libsignal_protocol::SignedPreKeyId::from(signed_pre_key_id),
-                    chrono::Local::now().timestamp().try_into().unwrap(),
-                    &signed_pre_key,
-                    &signed_pre_key_signature,
-                ),
-                None,
-            )
-            .now_or_never()
-            .ok_or(anyhow!("Cannot save pre_keys"))??;
+        signal_storage.save_signed_pre_key(&signed_pre_key)?;
 
         crate::info!(
             aparte,
@@ -1803,21 +1704,16 @@ impl OmemoMod {
                 let needed = 100u32.saturating_sub(keys.len() as u32);
 
                 // Generate fresh prekeys and persist them so we can decrypt later.
-                // Signal trait futures are !Send, so use now_or_never() (they always
-                // complete synchronously — the impl is a plain DB write).
                 let mut new_keys: Vec<(u32, PublicKey)> = Vec::with_capacity(needed as usize);
                 for (next_id, _) in (first_id..).zip(0..needed) {
-                    let key_pair = KeyPair::generate(&mut thread_rng());
-                    let record = libsignal_protocol::PreKeyRecord::new(
-                        libsignal_protocol::PreKeyId::from(next_id),
-                        &key_pair,
-                    );
+                    let record = PreKeyRecord {
+                        id: PreKeyId::from(next_id),
+                        key_pair: KeyPair::generate(&mut rand::rng()),
+                    };
                     signal_store
-                        .save_pre_key(libsignal_protocol::PreKeyId::from(next_id), &record, None)
-                        .now_or_never()
-                        .ok_or_else(|| anyhow!("Cannot save new prekey {next_id}"))?
+                        .save_pre_key(&record)
                         .map_err(|e| anyhow!("Cannot save new prekey {next_id}: {e}"))?;
-                    new_keys.push((next_id, key_pair.public_key));
+                    new_keys.push((next_id, record.key_pair.public_key));
                 }
 
                 // Keep the server's unconsumed keys; append the fresh ones
@@ -2406,8 +2302,8 @@ mod tests {
     #[test]
     fn bundle_publish_uses_open_access_model() {
         let jid = BareJid::new("user@localhost").unwrap();
-        let identity_key_pair = IdentityKeyPair::generate(&mut thread_rng());
-        let signed_pre_key = KeyPair::generate(&mut thread_rng());
+        let identity_key_pair = IdentityKeyPair::generate(&mut rand::rng());
+        let signed_pre_key = KeyPair::generate(&mut rand::rng());
 
         let iq = OmemoMod::publish_bundle_iq(
             &jid,
