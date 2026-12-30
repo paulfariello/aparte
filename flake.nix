@@ -30,7 +30,6 @@
           openssl.dev
           sqlite
           cacert
-          protobuf
           pre-commit
           asciinema
         ];
@@ -40,7 +39,6 @@
           export NIX_SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
           export CARGO_HTTP_CAINFO="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
           export OPENSSL_NO_VENDOR=1
-          export PROTOC="${pkgs.protobuf}/bin/protoc"
           export PATH="${pkgs.rust-analyzer}/bin:$PATH"
         '';
 
