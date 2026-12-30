@@ -17,7 +17,6 @@ use aes_gcm::{
 };
 use anyhow::{anyhow, Error, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
-use async_trait::async_trait;
 use diesel::prelude::*;
 use diesel::r2d2::{ConnectionManager, Pool};
 use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
@@ -48,8 +47,7 @@ impl std::fmt::Display for PasswordMismatch {
 impl std::error::Error for PasswordMismatch {}
 
 pub use models::{
-    OmemoContactDevice, OmemoIdentity, OmemoOwnDevice, OmemoPreKey, OmemoSenderKey, OmemoSession,
-    OmemoSignedPreKey,
+    OmemoContactDevice, OmemoIdentity, OmemoOwnDevice, OmemoPreKey, OmemoSession, OmemoSignedPreKey,
 };
 
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!();
@@ -381,7 +379,7 @@ impl Storage {
         &self,
         account: &Account,
         contact: &BareJid,
-    ) -> Result<Vec<libsignal_protocol::IdentityKey>> {
+    ) -> Result<Vec<rusty_ratchet::IdentityKey>> {
         use schema::omemo_identity;
         let mut conn = self
             .pool
@@ -394,7 +392,7 @@ impl Storage {
             .get_results(&mut conn)?
             .into_iter()
             .filter_map(|identity: OmemoIdentity| {
-                libsignal_protocol::IdentityKey::decode(&identity.identity).ok()
+                rusty_ratchet::IdentityKey::decode(&identity.identity).ok()
             })
             .collect())
     }
@@ -402,15 +400,13 @@ impl Storage {
     pub fn get_omemo_identity_key_pair(
         &self,
         account: &Account,
-    ) -> Result<libsignal_protocol::IdentityKeyPair> {
+    ) -> Result<rusty_ratchet::IdentityKeyPair> {
         log::debug!("Get own identity key pair");
         let identity = self
             .get_omemo_own_device(account)?
             .and_then(|device| device.identity)
             .ok_or(anyhow!("Missing own device identity"))?;
-        Ok(libsignal_protocol::IdentityKeyPair::try_from(
-            identity.as_ref(),
-        )?)
+        Ok(rusty_ratchet::IdentityKeyPair::try_from(identity.as_ref())?)
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -424,8 +420,8 @@ impl Storage {
     pub fn save_omemo_identity(
         &mut self,
         account: &Account,
-        address: &libsignal_protocol::ProtocolAddress,
-        identity: &libsignal_protocol::IdentityKey,
+        address: &rusty_ratchet::ProtocolAddress,
+        identity: &rusty_ratchet::IdentityKey,
     ) -> Result<bool> {
         use schema::omemo_identity;
         log::debug!("Save {address}'s identity");
@@ -462,9 +458,8 @@ impl Storage {
     pub fn is_omemo_trusted_identity(
         &self,
         account: &Account,
-        address: &libsignal_protocol::ProtocolAddress,
-        identity: &libsignal_protocol::IdentityKey,
-        _direction: libsignal_protocol::Direction,
+        address: &rusty_ratchet::ProtocolAddress,
+        identity: &rusty_ratchet::IdentityKey,
     ) -> Result<bool> {
         log::debug!("Is {address}'s identity trusted?");
         Ok(match self.get_omemo_identity(account, address)? {
@@ -477,8 +472,8 @@ impl Storage {
     pub fn get_omemo_identity(
         &self,
         account: &Account,
-        address: &libsignal_protocol::ProtocolAddress,
-    ) -> Result<Option<libsignal_protocol::IdentityKey>> {
+        address: &rusty_ratchet::ProtocolAddress,
+    ) -> Result<Option<rusty_ratchet::IdentityKey>> {
         use schema::omemo_identity;
         log::debug!("Get {address}'s identity");
         let mut conn = self
@@ -492,17 +487,15 @@ impl Storage {
             .filter(omemo_identity::device_id.eq(i64::from(u32::from(address.device_id()))))
             .first(&mut conn)
             .optional()?
-            .map(|identity: OmemoIdentity| {
-                libsignal_protocol::IdentityKey::decode(&identity.identity)
-            })
+            .map(|identity: OmemoIdentity| rusty_ratchet::IdentityKey::decode(&identity.identity))
             .transpose()?)
     }
 
     pub fn load_omemo_session(
         &self,
         account: &Account,
-        address: &libsignal_protocol::ProtocolAddress,
-    ) -> Result<Option<libsignal_protocol::SessionRecord>> {
+        address: &rusty_ratchet::ProtocolAddress,
+    ) -> Result<Option<rusty_ratchet::SessionRecord>> {
         use schema::omemo_session;
         log::debug!("Load session for {address}");
         let mut conn = self
@@ -517,7 +510,7 @@ impl Storage {
             .first(&mut conn)
             .optional()?
             .map(|session: OmemoSession| {
-                libsignal_protocol::SessionRecord::deserialize(&session.session)
+                rusty_ratchet::SessionRecord::deserialize(&session.session)
             })
             .transpose()?)
     }
@@ -525,8 +518,8 @@ impl Storage {
     pub fn store_omemo_session(
         &mut self,
         account: &Account,
-        address: &libsignal_protocol::ProtocolAddress,
-        session: &libsignal_protocol::SessionRecord,
+        address: &rusty_ratchet::ProtocolAddress,
+        session: &rusty_ratchet::SessionRecord,
     ) -> Result<()> {
         use schema::omemo_session;
         log::debug!("Store session for {address}");
@@ -539,7 +532,7 @@ impl Storage {
                 omemo_session::account.eq(account.to_string()),
                 omemo_session::user_id.eq(address.name()),
                 omemo_session::device_id.eq(i64::from(u32::from(address.device_id()))),
-                omemo_session::session.eq(session.serialize()?.clone()),
+                omemo_session::session.eq(session.serialize()),
             ))
             .on_conflict((
                 omemo_session::account,
@@ -547,7 +540,7 @@ impl Storage {
                 omemo_session::device_id,
             ))
             .do_update()
-            .set(omemo_session::session.eq(session.serialize()?.clone()))
+            .set(omemo_session::session.eq(session.serialize()))
             .execute(&mut conn)
             .map_err(signal_storage_display_error())?;
 
@@ -557,8 +550,8 @@ impl Storage {
     pub fn get_omemo_pre_key(
         &self,
         account: &Account,
-        pre_key_id: libsignal_protocol::PreKeyId,
-    ) -> Result<libsignal_protocol::PreKeyRecord> {
+        pre_key_id: rusty_ratchet::PreKeyId,
+    ) -> Result<rusty_ratchet::PreKeyRecord> {
         use schema::omemo_pre_key;
         log::debug!("Get pre key {pre_key_id}");
         let mut conn = self
@@ -573,14 +566,14 @@ impl Storage {
             .optional()?
             .ok_or_else(signal_storage_empty_error("PreKey not found"))
             .map(|pre_key: OmemoPreKey| {
-                libsignal_protocol::PreKeyRecord::deserialize(&pre_key.pre_key)
+                rusty_ratchet::PreKeyRecord::deserialize(&pre_key.pre_key)
             })??)
     }
 
     pub fn get_all_omemo_pre_key(
         &self,
         account: &Account,
-    ) -> Result<Vec<libsignal_protocol::PreKeyRecord>> {
+    ) -> Result<Vec<rusty_ratchet::PreKeyRecord>> {
         use schema::omemo_pre_key;
         log::debug!("Get all pre key");
         let mut conn = self
@@ -593,7 +586,7 @@ impl Storage {
             .get_results(&mut conn)?
             .into_iter()
             .filter_map(|pre_key: OmemoPreKey| {
-                libsignal_protocol::PreKeyRecord::deserialize(&pre_key.pre_key).ok()
+                rusty_ratchet::PreKeyRecord::deserialize(&pre_key.pre_key).ok()
             })
             .collect())
     }
@@ -601,8 +594,8 @@ impl Storage {
     pub fn save_omemo_pre_key(
         &mut self,
         account: &Account,
-        pre_key_id: libsignal_protocol::PreKeyId,
-        pre_key: &libsignal_protocol::PreKeyRecord,
+        pre_key_id: rusty_ratchet::PreKeyId,
+        pre_key: &rusty_ratchet::PreKeyRecord,
     ) -> Result<()> {
         use schema::omemo_pre_key;
         log::debug!("Save pre key {pre_key_id}");
@@ -614,11 +607,11 @@ impl Storage {
             .values((
                 omemo_pre_key::account.eq(account.to_string()),
                 omemo_pre_key::pre_key_id.eq(i64::from(u32::from(pre_key_id))),
-                omemo_pre_key::pre_key.eq(pre_key.serialize()?.clone()),
+                omemo_pre_key::pre_key.eq(pre_key.serialize()),
             ))
             .on_conflict((omemo_pre_key::account, omemo_pre_key::pre_key_id))
             .do_update()
-            .set(omemo_pre_key::pre_key.eq(pre_key.serialize()?.clone()))
+            .set(omemo_pre_key::pre_key.eq(pre_key.serialize()))
             .execute(&mut conn)
             .map_err(signal_storage_display_error())?;
 
@@ -628,7 +621,7 @@ impl Storage {
     pub fn remove_omemo_pre_key(
         &mut self,
         account: &Account,
-        pre_key_id: libsignal_protocol::PreKeyId,
+        pre_key_id: rusty_ratchet::PreKeyId,
     ) -> Result<()> {
         use schema::omemo_pre_key;
         log::debug!("Remove pre key {pre_key_id}");
@@ -651,8 +644,8 @@ impl Storage {
     pub fn get_omemo_signed_pre_key(
         &self,
         account: &Account,
-        signed_pre_key_id: libsignal_protocol::SignedPreKeyId,
-    ) -> Result<libsignal_protocol::SignedPreKeyRecord> {
+        signed_pre_key_id: rusty_ratchet::SignedPreKeyId,
+    ) -> Result<rusty_ratchet::SignedPreKeyRecord> {
         use schema::omemo_signed_pre_key;
         log::debug!("Get signed pre key {signed_pre_key_id}");
         let mut conn = self
@@ -670,15 +663,15 @@ impl Storage {
             .map_err(signal_storage_display_error())?
             .ok_or_else(signal_storage_empty_error("PreKey not found"))
             .map(|signed_pre_key: OmemoSignedPreKey| {
-                libsignal_protocol::SignedPreKeyRecord::deserialize(&signed_pre_key.signed_pre_key)
+                rusty_ratchet::SignedPreKeyRecord::deserialize(&signed_pre_key.signed_pre_key)
             })??)
     }
 
     pub fn save_omemo_signed_pre_key(
         &mut self,
         account: &Account,
-        signed_pre_key_id: libsignal_protocol::SignedPreKeyId,
-        signed_pre_key: &libsignal_protocol::SignedPreKeyRecord,
+        signed_pre_key_id: rusty_ratchet::SignedPreKeyId,
+        signed_pre_key: &rusty_ratchet::SignedPreKeyRecord,
     ) -> Result<()> {
         use schema::omemo_signed_pre_key;
         log::debug!("Save signed pre key {signed_pre_key_id}");
@@ -690,80 +683,18 @@ impl Storage {
             .values((
                 omemo_signed_pre_key::account.eq(account.to_string()),
                 omemo_signed_pre_key::signed_pre_key_id.eq(i64::from(u32::from(signed_pre_key_id))),
-                omemo_signed_pre_key::signed_pre_key.eq(signed_pre_key.serialize()?.clone()),
+                omemo_signed_pre_key::signed_pre_key.eq(signed_pre_key.serialize()),
             ))
             .on_conflict((
                 omemo_signed_pre_key::account,
                 omemo_signed_pre_key::signed_pre_key_id,
             ))
             .do_update()
-            .set(omemo_signed_pre_key::signed_pre_key.eq(signed_pre_key.serialize()?.clone()))
+            .set(omemo_signed_pre_key::signed_pre_key.eq(signed_pre_key.serialize()))
             .execute(&mut conn)
             .map_err(signal_storage_display_error())?;
 
         Ok(())
-    }
-
-    pub fn store_omemo_sender_key(
-        &mut self,
-        account: &Account,
-        sender: &libsignal_protocol::ProtocolAddress,
-        distribution_id: uuid::Uuid,
-        sender_key: &libsignal_protocol::SenderKeyRecord,
-    ) -> Result<()> {
-        use schema::omemo_sender_key;
-        log::debug!("Store sender key {sender}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
-        diesel::insert_into(omemo_sender_key::table)
-            .values((
-                omemo_sender_key::account.eq(account.to_string()),
-                omemo_sender_key::sender_id.eq(sender.name()),
-                omemo_sender_key::device_id.eq(i64::from(u32::from(sender.device_id()))),
-                omemo_sender_key::distribution_id.eq(distribution_id.as_bytes().to_vec()),
-                omemo_sender_key::sender_key.eq(sender_key.serialize()?.clone()),
-            ))
-            .on_conflict((
-                omemo_sender_key::account,
-                omemo_sender_key::sender_id,
-                omemo_sender_key::device_id,
-                omemo_sender_key::distribution_id,
-            ))
-            .do_update()
-            .set(omemo_sender_key::sender_key.eq(sender_key.serialize()?.clone()))
-            .execute(&mut conn)
-            .map_err(signal_storage_display_error())?;
-
-        Ok(())
-    }
-
-    pub fn load_omemo_sender_key(
-        &mut self,
-        account: &Account,
-        sender: &libsignal_protocol::ProtocolAddress,
-        distribution_id: uuid::Uuid,
-    ) -> Result<Option<libsignal_protocol::SenderKeyRecord>> {
-        use schema::omemo_sender_key;
-        log::debug!("Load sender key {sender}");
-        let mut conn = self
-            .pool
-            .get()
-            .map_err(signal_storage_error("Cannot connect to storage"))?;
-
-        Ok(omemo_sender_key::table
-            .filter(omemo_sender_key::account.eq(account.to_string()))
-            .filter(omemo_sender_key::sender_id.eq(sender.name()))
-            .filter(omemo_sender_key::device_id.eq(i64::from(u32::from(sender.device_id()))))
-            .filter(omemo_sender_key::distribution_id.eq(distribution_id.as_bytes().to_vec()))
-            .first(&mut conn)
-            .optional()
-            .map_err(signal_storage_display_error())?
-            .map(|sender_key: OmemoSenderKey| {
-                libsignal_protocol::SenderKeyRecord::deserialize(&sender_key.sender_key)
-            })
-            .transpose()?)
     }
 
     pub fn save_message_cleartext(
@@ -958,50 +889,23 @@ mod tests {
     }
 }
 
-fn signal_storage_error<T>(
-    str: &'static str,
-) -> impl Fn(T) -> libsignal_protocol::error::SignalProtocolError
+fn signal_storage_error<T>(str: &'static str) -> impl Fn(T) -> anyhow::Error
 where
-    T: std::error::Error + Send + Sync + std::panic::UnwindSafe + 'static,
+    T: std::error::Error + Send + Sync + 'static,
 {
-    move |e: T| {
-        libsignal_protocol::error::SignalProtocolError::ApplicationCallbackError(str, Box::new(e))
-    }
+    move |e: T| anyhow::Error::new(e).context(str)
 }
 
-fn signal_storage_display_error<T>() -> impl Fn(T) -> libsignal_protocol::error::SignalProtocolError
+fn signal_storage_display_error<T>() -> impl Fn(T) -> anyhow::Error
 where
     T: std::fmt::Display,
 {
-    move |e: T| {
-        libsignal_protocol::error::SignalProtocolError::ApplicationCallbackError(
-            "Storage Error",
-            Box::new(UnwindSafeResultError(format!("{e}"))),
-        )
-    }
+    move |e: T| anyhow!("Storage Error: {e}")
 }
 
-fn signal_storage_empty_error(
-    str: &'static str,
-) -> impl Fn() -> libsignal_protocol::error::SignalProtocolError {
-    move || {
-        libsignal_protocol::error::SignalProtocolError::ApplicationCallbackError(
-            str,
-            Box::new(UnwindSafeResultError(String::new())),
-        )
-    }
+fn signal_storage_empty_error(str: &'static str) -> impl Fn() -> anyhow::Error {
+    move || anyhow!(str)
 }
-
-#[derive(Debug)]
-struct UnwindSafeResultError(String);
-
-impl std::fmt::Display for UnwindSafeResultError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::error::Error for UnwindSafeResultError {}
 
 #[derive(Clone)]
 pub struct SignalStorage {
@@ -1020,170 +924,100 @@ impl SignalStorage {
     }
 }
 
-#[async_trait(?Send)]
-impl libsignal_protocol::IdentityKeyStore for SignalStorage {
-    async fn get_identity_key_pair(
-        &self,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<libsignal_protocol::IdentityKeyPair> {
+impl rusty_ratchet::CryptoStore for SignalStorage {
+    fn get_identity_key_pair(&self) -> rusty_ratchet::Result<rusty_ratchet::IdentityKeyPair> {
         self.storage
             .get_omemo_identity_key_pair(&self.account)
-            .map_err(signal_storage_display_error())
+            .map_err(rusty_ratchet::Error::store)
     }
 
-    async fn get_local_registration_id(
-        &self,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<u32> {
+    fn get_local_registration_id(&self) -> rusty_ratchet::Result<u32> {
         log::debug!("Get local registration id");
         self.storage
             .get_omemo_local_registration_id(&self.account)
-            .map_err(signal_storage_display_error())
+            .map_err(rusty_ratchet::Error::store)
     }
 
-    async fn save_identity(
+    fn save_identity(
         &mut self,
-        address: &libsignal_protocol::ProtocolAddress,
-        identity: &libsignal_protocol::IdentityKey,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<bool> {
+        address: &rusty_ratchet::ProtocolAddress,
+        identity: &rusty_ratchet::IdentityKey,
+    ) -> rusty_ratchet::Result<bool> {
         self.storage
             .save_omemo_identity(&self.account, address, identity)
-            .map_err(signal_storage_display_error())
+            .map_err(rusty_ratchet::Error::store)
     }
 
-    async fn is_trusted_identity(
+    fn is_trusted_identity(
         &self,
-        address: &libsignal_protocol::ProtocolAddress,
-        identity: &libsignal_protocol::IdentityKey,
-        _direction: libsignal_protocol::Direction,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<bool> {
+        address: &rusty_ratchet::ProtocolAddress,
+        identity: &rusty_ratchet::IdentityKey,
+    ) -> rusty_ratchet::Result<bool> {
         self.storage
-            .is_omemo_trusted_identity(&self.account, address, identity, _direction)
-            .map_err(signal_storage_display_error())
+            .is_omemo_trusted_identity(&self.account, address, identity)
+            .map_err(rusty_ratchet::Error::store)
     }
 
-    async fn get_identity(
+    fn load_session(
         &self,
-        address: &libsignal_protocol::ProtocolAddress,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<Option<libsignal_protocol::IdentityKey>> {
-        self.storage
-            .get_omemo_identity(&self.account, address)
-            .map_err(signal_storage_display_error())
-    }
-}
-
-#[async_trait(?Send)]
-impl libsignal_protocol::SessionStore for SignalStorage {
-    async fn load_session(
-        &self,
-        address: &libsignal_protocol::ProtocolAddress,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<Option<libsignal_protocol::SessionRecord>> {
+        address: &rusty_ratchet::ProtocolAddress,
+    ) -> rusty_ratchet::Result<Option<rusty_ratchet::SessionRecord>> {
         self.storage
             .load_omemo_session(&self.account, address)
-            .map_err(signal_storage_display_error())
+            .map_err(rusty_ratchet::Error::store)
     }
 
-    async fn store_session(
+    fn store_session(
         &mut self,
-        address: &libsignal_protocol::ProtocolAddress,
-        session: &libsignal_protocol::SessionRecord,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<()> {
+        address: &rusty_ratchet::ProtocolAddress,
+        record: &rusty_ratchet::SessionRecord,
+    ) -> rusty_ratchet::Result<()> {
         self.storage
-            .store_omemo_session(&self.account, address, session)
-            .map_err(signal_storage_display_error())
+            .store_omemo_session(&self.account, address, record)
+            .map_err(rusty_ratchet::Error::store)
     }
-}
 
-#[async_trait(?Send)]
-impl libsignal_protocol::PreKeyStore for SignalStorage {
-    async fn get_pre_key(
+    fn get_pre_key(
         &self,
-        pre_key_id: libsignal_protocol::PreKeyId,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<libsignal_protocol::PreKeyRecord> {
+        id: rusty_ratchet::PreKeyId,
+    ) -> rusty_ratchet::Result<rusty_ratchet::PreKeyRecord> {
         self.storage
-            .get_omemo_pre_key(&self.account, pre_key_id)
-            .map_err(signal_storage_display_error())
+            .get_omemo_pre_key(&self.account, id)
+            .map_err(rusty_ratchet::Error::store)
     }
 
-    async fn save_pre_key(
-        &mut self,
-        pre_key_id: libsignal_protocol::PreKeyId,
-        pre_key: &libsignal_protocol::PreKeyRecord,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<()> {
+    fn save_pre_key(&mut self, record: &rusty_ratchet::PreKeyRecord) -> rusty_ratchet::Result<()> {
         self.storage
-            .save_omemo_pre_key(&self.account, pre_key_id, pre_key)
-            .map_err(signal_storage_display_error())
+            .save_omemo_pre_key(&self.account, record.id, record)
+            .map_err(rusty_ratchet::Error::store)
     }
 
-    async fn remove_pre_key(
-        &mut self,
-        pre_key_id: libsignal_protocol::PreKeyId,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<()> {
+    fn remove_pre_key(&mut self, id: rusty_ratchet::PreKeyId) -> rusty_ratchet::Result<()> {
         self.storage
-            .remove_omemo_pre_key(&self.account, pre_key_id)
-            .map_err(signal_storage_display_error())?;
+            .remove_omemo_pre_key(&self.account, id)
+            .map_err(rusty_ratchet::Error::store)?;
 
         self.deleted_pre_keys
             .store(true, std::sync::atomic::Ordering::Relaxed);
 
         Ok(())
     }
-}
 
-#[async_trait(?Send)]
-impl libsignal_protocol::SignedPreKeyStore for SignalStorage {
-    async fn get_signed_pre_key(
+    fn get_signed_pre_key(
         &self,
-        signed_pre_key_id: libsignal_protocol::SignedPreKeyId,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<libsignal_protocol::SignedPreKeyRecord> {
+        id: rusty_ratchet::SignedPreKeyId,
+    ) -> rusty_ratchet::Result<rusty_ratchet::SignedPreKeyRecord> {
         self.storage
-            .get_omemo_signed_pre_key(&self.account, signed_pre_key_id)
-            .map_err(signal_storage_display_error())
+            .get_omemo_signed_pre_key(&self.account, id)
+            .map_err(rusty_ratchet::Error::store)
     }
 
-    async fn save_signed_pre_key(
+    fn save_signed_pre_key(
         &mut self,
-        signed_pre_key_id: libsignal_protocol::SignedPreKeyId,
-        signed_pre_key: &libsignal_protocol::SignedPreKeyRecord,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<()> {
+        record: &rusty_ratchet::SignedPreKeyRecord,
+    ) -> rusty_ratchet::Result<()> {
         self.storage
-            .save_omemo_signed_pre_key(&self.account, signed_pre_key_id, signed_pre_key)
-            .map_err(signal_storage_display_error())
-    }
-}
-
-#[async_trait(?Send)]
-impl libsignal_protocol::SenderKeyStore for SignalStorage {
-    async fn store_sender_key(
-        &mut self,
-        sender: &libsignal_protocol::ProtocolAddress,
-        distribution_id: uuid::Uuid,
-        sender_key: &libsignal_protocol::SenderKeyRecord,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<()> {
-        self.storage
-            .store_omemo_sender_key(&self.account, sender, distribution_id, sender_key)
-            .map_err(signal_storage_display_error())
-    }
-
-    async fn load_sender_key(
-        &mut self,
-        sender: &libsignal_protocol::ProtocolAddress,
-        distribution_id: uuid::Uuid,
-        _ctx: libsignal_protocol::Context,
-    ) -> libsignal_protocol::error::Result<Option<libsignal_protocol::SenderKeyRecord>> {
-        self.storage
-            .load_omemo_sender_key(&self.account, sender, distribution_id)
-            .map_err(signal_storage_display_error())
+            .save_omemo_signed_pre_key(&self.account, record.id, record)
+            .map_err(rusty_ratchet::Error::store)
     }
 }

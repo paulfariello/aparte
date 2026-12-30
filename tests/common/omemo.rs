@@ -1,30 +1,125 @@
-use std::convert::TryFrom;
+use std::collections::HashMap;
 
 use aes_gcm::{
     aead::{Aead, AeadCore, KeyInit, OsRng},
     Aes128Gcm,
 };
-use futures::FutureExt;
-use libsignal_protocol::{
-    message_decrypt, message_encrypt, process_prekey_bundle, CiphertextMessage, IdentityKey,
-    IdentityKeyPair, InMemSignalProtocolStore, KeyPair, PreKeyBundle, PreKeyRecord,
-    PreKeySignalMessage, PreKeyStore, ProtocolAddress, PublicKey, SignalMessage,
-    SignedPreKeyRecord, SignedPreKeyStore,
+use rand::random;
+use rusty_ratchet::{
+    message_decrypt, message_encrypt, process_prekey_bundle, CiphertextMessage, CryptoStore,
+    IdentityKey, IdentityKeyPair, KeyPair, PreKeyBundle, PreKeyId, PreKeyRecord, ProtocolAddress,
+    PublicKey, SessionRecord, SignedPreKeyId, SignedPreKeyRecord,
 };
-use rand::{random, thread_rng};
 use xmpp_parsers::{jid::BareJid, legacy_omemo};
+
+struct MemoryStore {
+    identity_key_pair: IdentityKeyPair,
+    registration_id: u32,
+    identities: HashMap<String, IdentityKey>,
+    sessions: HashMap<String, SessionRecord>,
+    pre_keys: HashMap<u32, PreKeyRecord>,
+    signed_pre_keys: HashMap<u32, SignedPreKeyRecord>,
+}
+
+impl MemoryStore {
+    fn new(identity_key_pair: IdentityKeyPair, registration_id: u32) -> Self {
+        Self {
+            identity_key_pair,
+            registration_id,
+            identities: HashMap::new(),
+            sessions: HashMap::new(),
+            pre_keys: HashMap::new(),
+            signed_pre_keys: HashMap::new(),
+        }
+    }
+}
+
+impl CryptoStore for MemoryStore {
+    fn get_identity_key_pair(&self) -> rusty_ratchet::Result<IdentityKeyPair> {
+        Ok(self.identity_key_pair.clone())
+    }
+
+    fn get_local_registration_id(&self) -> rusty_ratchet::Result<u32> {
+        Ok(self.registration_id)
+    }
+
+    fn save_identity(
+        &mut self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> rusty_ratchet::Result<bool> {
+        let replaced = self.identities.insert(address.to_string(), *identity);
+        Ok(replaced.is_some_and(|previous| previous != *identity))
+    }
+
+    fn is_trusted_identity(
+        &self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> rusty_ratchet::Result<bool> {
+        Ok(self
+            .identities
+            .get(&address.to_string())
+            .is_none_or(|stored| stored == identity))
+    }
+
+    fn load_session(
+        &self,
+        address: &ProtocolAddress,
+    ) -> rusty_ratchet::Result<Option<SessionRecord>> {
+        Ok(self.sessions.get(&address.to_string()).cloned())
+    }
+
+    fn store_session(
+        &mut self,
+        address: &ProtocolAddress,
+        record: &SessionRecord,
+    ) -> rusty_ratchet::Result<()> {
+        self.sessions.insert(address.to_string(), record.clone());
+        Ok(())
+    }
+
+    fn get_pre_key(&self, id: PreKeyId) -> rusty_ratchet::Result<PreKeyRecord> {
+        self.pre_keys
+            .get(&u32::from(id))
+            .cloned()
+            .ok_or_else(|| rusty_ratchet::Error::store(format!("missing pre key {id}")))
+    }
+
+    fn save_pre_key(&mut self, record: &PreKeyRecord) -> rusty_ratchet::Result<()> {
+        self.pre_keys.insert(u32::from(record.id), record.clone());
+        Ok(())
+    }
+
+    fn remove_pre_key(&mut self, id: PreKeyId) -> rusty_ratchet::Result<()> {
+        self.pre_keys.remove(&u32::from(id));
+        Ok(())
+    }
+
+    fn get_signed_pre_key(&self, id: SignedPreKeyId) -> rusty_ratchet::Result<SignedPreKeyRecord> {
+        self.signed_pre_keys
+            .get(&u32::from(id))
+            .cloned()
+            .ok_or_else(|| rusty_ratchet::Error::store(format!("missing signed pre key {id}")))
+    }
+
+    fn save_signed_pre_key(&mut self, record: &SignedPreKeyRecord) -> rusty_ratchet::Result<()> {
+        self.signed_pre_keys
+            .insert(u32::from(record.id), record.clone());
+        Ok(())
+    }
+}
 
 /// Keys and Signal store for a simulated remote contact in tests.
 pub struct ContactKeys {
     pub device_id: u32,
     pub bundle: legacy_omemo::Bundle,
-    store: InMemSignalProtocolStore,
-    identity_key_pair: IdentityKeyPair,
+    store: MemoryStore,
 }
 
 impl ContactKeys {
     pub fn generate() -> Self {
-        let mut rng = thread_rng();
+        let mut rng = rand::rng();
         let device_id: u32 = random::<u32>() % (2u32.pow(31) - 1) + 1;
         let identity = IdentityKeyPair::generate(&mut rng);
         let signed_pre_key = KeyPair::generate(&mut rng);
@@ -32,8 +127,7 @@ impl ContactKeys {
         let sig: Vec<u8> = identity
             .private_key()
             .calculate_signature(&signed_pre_key.public_key.serialize(), &mut rng)
-            .expect("signature")
-            .into_vec();
+            .to_vec();
         let pre_key = KeyPair::generate(&mut rng);
         let pre_key_id = 1u32;
 
@@ -56,31 +150,26 @@ impl ContactKeys {
             }),
         };
 
-        let mut store = InMemSignalProtocolStore::new(identity, device_id).expect("store");
+        let mut store = MemoryStore::new(identity, device_id);
         store
-            .save_pre_key(
-                pre_key_id.into(),
-                &PreKeyRecord::new(pre_key_id.into(), &pre_key),
-                None,
-            )
-            .now_or_never()
-            .expect("future resolved")
+            .save_pre_key(&PreKeyRecord {
+                id: pre_key_id.into(),
+                key_pair: pre_key,
+            })
             .expect("save pre key");
         store
-            .save_signed_pre_key(
-                signed_pre_key_id.into(),
-                &SignedPreKeyRecord::new(signed_pre_key_id.into(), 0, &signed_pre_key, &sig),
-                None,
-            )
-            .now_or_never()
-            .expect("future resolved")
+            .save_signed_pre_key(&SignedPreKeyRecord {
+                id: signed_pre_key_id.into(),
+                timestamp: 0,
+                key_pair: signed_pre_key,
+                signature: sig,
+            })
             .expect("save signed pre key");
 
         Self {
             device_id,
             bundle,
             store,
-            identity_key_pair: identity,
         }
     }
 
@@ -93,21 +182,15 @@ impl ContactKeys {
         body: &str,
     ) -> legacy_omemo::Encrypted {
         let aparte_addr = ProtocolAddress::new(aparte_jid.to_string(), aparte_device_id.into());
-        let prekey_bundle = bundle_to_prekey_bundle(aparte_device_id, aparte_bundle);
+        let prekey_bundle = bundle_to_prekey_bundle(aparte_bundle);
 
-        let mut store2 = self.store.clone();
         process_prekey_bundle(
             &aparte_addr,
-            &mut store2,
             &mut self.store,
             &prekey_bundle,
-            &mut thread_rng(),
-            None,
+            &mut rand::rng(),
         )
-        .now_or_never()
-        .expect("future resolved")
         .expect("process_prekey_bundle");
-        self.store = store2;
 
         const KEY_SIZE: usize = 16;
         const MAC_SIZE: usize = 16;
@@ -123,24 +206,9 @@ impl ContactKeys {
         dek_and_mac[..KEY_SIZE].copy_from_slice(&dek);
         dek_and_mac[KEY_SIZE..].copy_from_slice(&encrypted_body[body.len()..]);
 
-        let mut store2 = self.store.clone();
-        let ciphertext = message_encrypt(
-            &dek_and_mac,
-            &aparte_addr,
-            &mut self.store,
-            &mut store2,
-            None,
-        )
-        .now_or_never()
-        .expect("future resolved")
-        .expect("message_encrypt");
-        self.store = store2;
-
-        let (prekey, data) = match ciphertext {
-            CiphertextMessage::PreKeySignalMessage(m) => (true, m.serialized().to_vec()),
-            CiphertextMessage::SignalMessage(m) => (false, m.serialized().to_vec()),
-            _ => unreachable!("unexpected ciphertext type"),
-        };
+        let ciphertext =
+            message_encrypt(&dek_and_mac, &aparte_addr, &mut self.store).expect("message_encrypt");
+        let (prekey, data) = (ciphertext.is_prekey(), ciphertext.serialized().to_vec());
 
         legacy_omemo::Encrypted {
             header: legacy_omemo::Header {
@@ -177,39 +245,17 @@ impl ContactKeys {
             .find(|k| k.rid == self.device_id)
             .ok_or_else(|| anyhow::anyhow!("no key for device {}", self.device_id))?;
 
-        let ciphertext_message = if key.prekey {
-            CiphertextMessage::PreKeySignalMessage(
-                PreKeySignalMessage::try_from(key.data.as_slice())
-                    .map_err(|e| anyhow::anyhow!("invalid prekey message: {e}"))?,
-            )
-        } else {
-            CiphertextMessage::SignalMessage(
-                SignalMessage::try_from(key.data.as_slice())
-                    .map_err(|e| anyhow::anyhow!("invalid signal message: {e}"))?,
-            )
-        };
+        let ciphertext_message = CiphertextMessage::parse(key.prekey, key.data.as_slice())
+            .map_err(|e| anyhow::anyhow!("invalid key message: {e}"))?;
 
         let remote_address = ProtocolAddress::new(sender_jid.to_string(), sender_device_id.into());
 
-        // Clone the store for each trait-object slot that message_decrypt needs.
-        // InMemSignalProtocolStore is not splittable into independent mutable
-        // borrows, so we clone per parameter and merge the mutation we care
-        // about (the consumed pre-key) back via whichever clone handles it.
-        let mut s_session = self.store.clone();
-        let mut s_identity = self.store.clone();
-        let mut s_signed = self.store.clone();
-        let dek_and_mac = message_decrypt(
+        let (dek_and_mac, _) = message_decrypt(
             &ciphertext_message,
             &remote_address,
-            &mut s_session,
-            &mut s_identity,
-            &mut self.store, // pre_key_store — consumes the prekey here
-            &mut s_signed,
-            &mut thread_rng(),
-            None,
+            &mut self.store,
+            &mut rand::rng(),
         )
-        .now_or_never()
-        .ok_or_else(|| anyhow::anyhow!("decrypt future did not resolve synchronously"))?
         .map_err(|e| anyhow::anyhow!("Signal decryption failed: {e}"))?;
 
         anyhow::ensure!(
@@ -242,7 +288,7 @@ impl ContactKeys {
     }
 }
 
-fn bundle_to_prekey_bundle(device_id: u32, bundle: &legacy_omemo::Bundle) -> PreKeyBundle {
+fn bundle_to_prekey_bundle(bundle: &legacy_omemo::Bundle) -> PreKeyBundle {
     let spk = bundle.signed_pre_key_public.as_ref().expect("spk");
     let signed_pre_key_id = spk.signed_pre_key_id.expect("spk id");
     let signed_pre_key = PublicKey::deserialize(&spk.data).expect("spk pubkey");
@@ -264,14 +310,11 @@ fn bundle_to_prekey_bundle(device_id: u32, bundle: &legacy_omemo::Bundle) -> Pre
     let pre_key_id = prekey.pre_key_id;
     let pre_key_pub = PublicKey::deserialize(&prekey.data).expect("prekey pubkey");
 
-    PreKeyBundle::new(
-        0,
-        device_id.into(),
-        Some((pre_key_id.into(), pre_key_pub)),
-        signed_pre_key_id.into(),
-        signed_pre_key,
-        sig.to_vec(),
+    PreKeyBundle {
+        pre_key: Some((pre_key_id.into(), pre_key_pub)),
+        signed_pre_key_id: signed_pre_key_id.into(),
+        signed_pre_key_public: signed_pre_key,
+        signed_pre_key_signature: sig.to_vec(),
         identity_key,
-    )
-    .expect("prekey bundle")
+    }
 }
